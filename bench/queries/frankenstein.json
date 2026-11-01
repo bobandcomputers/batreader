@@ -1,0 +1,8 @@
+{
+  "id": "frankenstein",
+  "query": "Frankenstein by Mary Shelley",
+  "judged": [
+    { "match": "gutenberg.org/ebooks/84", "level": 3 },
+    { "match": "archive.org/details/frankenstein", "level": 2 }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "id": "the-hobbit",
+  "query": "The Hobbit by Tolkien",
+  "judged": [
+    { "match": "gutenberg.org/ebooks/37", "level": 3 },
+    { "match": "archive.org/details/thehobbit", "level": 3 },
+    { "match": "openlibrary.org/search", "level": 1 }
+  ]
+}
