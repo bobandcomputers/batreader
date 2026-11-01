@@ -376,25 +376,36 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     setPanelScroll(0);
     setAnalysis(null);
     setAnalysisNote(undefined);
-    const cfg = await loadConfig();
-    const res = await lookup(sel.word, cfg.dict, neighborsOf(lines, wordCursor));
-    if (seq !== lookupSeq.current) return; // a newer selection superseded this one
-    if (res.entry && res.entry.senses.length) {
-      const lemma = res.entry.lemma;
-      setPanel({ kind: 'entry', word: sel.word, lemma, result: res, senseIdx: 0, sentence: sel.sentence });
-      if (withExplain) void runExplain(sel.word, res.entry, sel.sentence, cfg);
-    } else {
-      setPanel({ kind: 'notfound', word: sel.word, note: res.note });
+    try {
+      const cfg = await loadConfig();
+      const res = await lookup(sel.word, cfg.dict, neighborsOf(lines, wordCursor));
+      if (seq !== lookupSeq.current) return; // a newer selection superseded this one
+      if (res.entry && res.entry.senses.length) {
+        const lemma = res.entry.lemma;
+        setPanel({ kind: 'entry', word: sel.word, lemma, result: res, senseIdx: 0, sentence: sel.sentence });
+        if (withExplain) void runExplain(sel.word, res.entry, sel.sentence, cfg);
+      } else {
+        setPanel({ kind: 'notfound', word: sel.word, note: res.note });
+      }
+    } catch (e) {
+      // a failed lookup is a message, never a broken reader
+      if (seq === lookupSeq.current) {
+        setPanel({ kind: 'notfound', word: sel.word, note: `lookup failed: ${e instanceof Error ? e.message.slice(0, 120) : String(e)}` });
+      }
     }
   }
 
   async function runExplain(word: string, entry: import('../dict/types.js').DictEntry | null, sentence: string, cfg: Awaited<ReturnType<typeof loadConfig>>): Promise<void> {
     const seq = lookupSeq.current;
     setAnalysisNote('asking…');
-    const out = await explainInContext(word, entry, sentence, cfg);
-    if (seq !== lookupSeq.current) return;
-    setAnalysis(out.analysis);
-    setAnalysisNote(out.unavailable);
+    try {
+      const out = await explainInContext(word, entry, sentence, cfg);
+      if (seq !== lookupSeq.current) return;
+      setAnalysis(out.analysis);
+      setAnalysisNote(out.unavailable);
+    } catch (e) {
+      if (seq === lookupSeq.current) setAnalysisNote(`explanation failed: ${e instanceof Error ? e.message.slice(0, 80) : String(e)}`);
+    }
   }
 
   async function openPhrase(): Promise<void> {
@@ -713,10 +724,14 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
   const HINTS = ' · < > chunk · / find · w word · V vocab · t toc · T theme · F font · +− size · R rsvp · S scroll · m bm · ? help · q exit';
   const statusRaw = ` ${title} sec ${secIdx + 1}/${sections.length} · ${pct}%` + HINTS;
   const statusRows = Math.min(4, 1 + Math.floor(statusRaw.length / Math.max(40, width - 2)));
-  const overlayRows = mode === 'notebook' ? PICK_WINDOW() + 5
+  // Overlay windows take the exact remainder of the frame once reader chrome is
+  // paid, so an open overlay can never push the frame past the terminal height.
+  const pickWin = Math.max(PICK_MIN, rows() - 10 - noticeRow - spinnerRow - statusRows);
+  const helpWin = Math.max(PICK_MIN, rows() - 12 - noticeRow - spinnerRow - statusRows);
+  const overlayRows = mode === 'notebook' ? pickWin + 4
     : mode === 'note-input' ? 4
-    : mode === 'help' ? helpHeight() + 3
-    : (mode === 'toc' || mode === 'marks' || mode === 'theme' || mode === 'font') ? PICK_WINDOW() + 5
+    : mode === 'help' ? helpWin + 3
+    : (mode === 'toc' || mode === 'marks' || mode === 'theme' || mode === 'font') ? pickWin + 4
     : 0;
   const page = Math.max(1, rows() - 3 - noticeRow - spinnerRow - statusRows - overlayRows); // +1 spare row: the frame must never outgrow the viewport
   const chromeH = 2 + noticeRow + spinnerRow + statusRows + overlayRows;
@@ -794,7 +809,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
         </Box>
       )}
       {(mode === 'toc' || mode === 'marks' || mode === 'theme' || mode === 'font') && <Picker mode={mode} tick={themeTick} />}
-      {mode === 'help' && <HelpOverlay />}
+      {mode === 'help' && <HelpOverlay win={helpWin} />}
     </>
   );
 
@@ -863,8 +878,8 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     return out;
   }
 
-  function HelpOverlay(): React.ReactElement {
-    const h = helpHeight();
+  function HelpOverlay({ win }: { win: number }): React.ReactElement {
+    const h = win;
     const all = helpLines();
     const maxScroll = Math.max(0, all.length - h);
     const start = Math.max(0, Math.min(pickIdx, maxScroll));
@@ -895,7 +910,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
         )}
         {mode === 'font' && fontList === undefined && <Text>{t.secondary(' loading system fonts…')}</Text>}
         {mode === 'font' && fontList === null && <Text>{t.error(' fc-list unavailable — install fontconfig (fonts still settable in your terminal)')}</Text>}
-        {items.slice(winStart, winStart + PICK_WINDOW()).map((item, i) => {
+        {items.slice(winStart, winStart + pickWin).map((item, i) => {
           const abs = winStart + i;
           const badge = badges?.[abs];
           const badgeTxt = mode === 'theme'
@@ -916,7 +931,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
             </Text>
           );
         })}
-        <Text>{t.dim(` ${winStart + 1}–${Math.min(items.length, winStart + PICK_WINDOW())} of ${items.length} · j/k move · pgup/pgdn · ⏎ pick · esc close`)}</Text>
+        <Text>{t.dim(` ${winStart + 1}–${Math.min(items.length, winStart + pickWin)} of ${items.length} · j/k move · pgup/pgdn · ⏎ pick · esc close`)}</Text>
       </Box>
     );
   }
@@ -954,7 +969,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
       return out;
     }
     const entry = panel.result.entry!;
-    const senses = entry.senses;
+    const senses = entry.senses?.length ? entry.senses : [{ pos: '', definition: '(entry has no usable definition)' }];
     const sense = senses[Math.min(panel.senseIdx, senses.length - 1)]!;
 
     // word head — can be long; wrap it too so nothing is clipped
@@ -992,7 +1007,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     }
     if (panel.result.phraseCandidates.length) out.push(t.accent(` phrase? “${panel.result.phraseCandidates[0]!}” — p to view`));
     out.push('');
-    out.push(t.dim(` source: ${[...entry.sources, ...(analysis ? [`ai:${analysis.model}`] : [])].join(' + ')}`));
+    out.push(t.dim(` source: ${[...(entry.sources ?? []), ...(analysis ? [`ai:${analysis.model}`] : [])].join(' + ')}`));
     if (analysis) out.push(t.dim(' AI text is generated — not a dictionary definition'));
     return out;
   }
@@ -1017,7 +1032,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
 
   function NotebookOverlay(): React.ReactElement {
     if (!notebook) return <></>;
-    const winStart = Math.max(0, Math.min(notebook.idx - 2, Math.max(0, notebook.entries.length - PICK_WINDOW())));
+    const winStart = Math.max(0, Math.min(notebook.idx - 2, Math.max(0, notebook.entries.length - pickWin)));
     return (
       <Box flexDirection="column">
         <Text>{t.rule(rule)}</Text>
@@ -1033,7 +1048,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
         ) : notebook.entries.length === 0 ? (
           <Text>{t.secondary(' no saved words yet')}</Text>
         ) : (
-          notebook.entries.slice(winStart, winStart + PICK_WINDOW()).map((e, i) => (
+          notebook.entries.slice(winStart, winStart + pickWin).map((e, i) => (
             <Text key={e.id}>{winStart + i === notebook.idx
               ? t.now(` ▸ ${trunc(e.word, 24)} — ${trunc(e.definition, Math.max(20, width - 34))}`)
               : t.secondary(`   ${trunc(e.word, 24)} — ${trunc(e.definition, Math.max(20, width - 34))}`)}</Text>
