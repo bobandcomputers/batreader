@@ -50,6 +50,17 @@ function fakeResult(status?: AvailabilityRecord['status']): RankedResult {
   };
 }
 
+test('reflowAnchor: word stays at the same on-screen slot after a reflow', async () => {
+  const { reflowAnchor } = await import('../src/ui/word-lookup.js');
+  // word at line 50, view at 45 → slot 5 (of 10-page view); after reflow the
+  // word moves to line 120 → the view must open at 115, not snap to 0/45
+  assert.equal(reflowAnchor(50, 45, 10, 120), 115);
+  // slot preserved exactly (3 - 0 = 3 lines above the word)
+  assert.equal(reflowAnchor(3, 0, 10, 200), 197);
+  // never negative near the top
+  assert.equal(reflowAnchor(2, 5, 10, 0), 0);
+});
+
 test('filterRows: fulltext / download / online stay distinct', () => {
   const rows = [fakeResult('FULL_TEXT'), fakeResult('DIRECT_DOWNLOAD'), fakeResult('ONLINE_READER'), fakeResult()];
   assert.deepEqual(filterRows(rows, 'all').length, 4);

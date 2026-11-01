@@ -131,4 +131,15 @@ export type PanelState =
   | { kind: 'entry'; word: string; lemma: string; result: import('../dict/types.js').LookupResult; senseIdx: number; sentence: string }
   | { kind: 'notfound'; word: string; note?: string };
 
+/**
+ * Reading anchor across a reflow (panel open narrows the column; width/font
+ * changes otherwise). A reflow renumbers lines; a stale view offset would show
+ * text from earlier in the chunk — "jump to the start". Keep the word under the
+ * cursor at the SAME on-screen slot it occupied before the reflow.
+ */
+export function reflowAnchor(oldWordLine: number, oldLineOff: number, page: number, newWordLine: number): number {
+  const slot = Math.max(0, Math.min(oldWordLine - oldLineOff, Math.max(0, page - 1)));
+  return Math.max(0, newWordLine - slot);
+}
+
 export { wordsOfLine };

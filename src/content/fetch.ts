@@ -26,6 +26,8 @@ export interface FetchOpts {
   maxBytes?: number;         // bounded body read; aborts stream beyond cap
   accept?: string;
   signal?: AbortSignal;
+  /** raw network transport retries (fetch failed / EOF); HTTP statuses never retry */
+  attempts?: number;
 }
 
 export interface GuardedResponse {
@@ -91,7 +93,36 @@ export function isPublicIp(ip: string): boolean {
 }
 
 /** Fetch with the full guard stack. Body is always read bounded. */
+export interface FetchOpts {
+  method?: 'GET' | 'HEAD';
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+  maxRedirects?: number;
+  maxBytes?: number;         // bounded body read; aborts stream beyond cap
+  accept?: string;
+  signal?: AbortSignal;
+  /** raw network transport retries (fetch failed / EOF); HTTP statuses never retry */
+  attempts?: number;
+}
+
 export async function guardedFetch(rawUrl: string, opts: FetchOpts = {}): Promise<GuardedResponse> {
+  const attempts = Math.max(1, opts.attempts ?? 2);
+  let lastErr: unknown;
+  for (let a = 0; a < attempts; a++) {
+    try {
+      return await guardedFetchOnce(rawUrl, opts);
+    } catch (e) {
+      const code = e instanceof GuardError ? e.code : '';
+      if (code !== 'network' || a === attempts - 1) throw e;
+      lastErr = e;
+      // dns_error may be a resolver blip; back off briefly and try the transport once more
+      await new Promise((r) => setTimeout(r, 350 + a * 650));
+    }
+  }
+  throw lastErr;
+}
+
+async function guardedFetchOnce(rawUrl: string, opts: FetchOpts = {}): Promise<GuardedResponse> {
   const {
     method = 'GET',
     headers = {},

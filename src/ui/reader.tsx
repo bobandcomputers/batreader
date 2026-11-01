@@ -21,7 +21,7 @@ import { loadVocabulary, saveVocabEntry, removeVocabEntry, setVocabNote, type Vo
 import { sentenceForOccurrence, nthOccurrenceBefore, paragraphOf, wordsOfLine, type LineWord } from '../dict/words.js';
 import { cleanWordToken } from '../dict/lemmatize.js';
 import type { ContextAnalysis } from '../dict/types.js';
-import { clampCursor, moveWordCursor, ordinalOf, cursorAtOrdinal, firstLookupableFrom, wordAt, neighborsOf, type WordCursor, type PanelState } from './word-lookup.js';
+import { clampCursor, moveWordCursor, ordinalOf, cursorAtOrdinal, firstLookupableFrom, wordAt, neighborsOf, reflowAnchor, type WordCursor, type PanelState } from './word-lookup.js';
 import { printableChunk } from './input-text.js';
 import { Spinner } from './spinner.js';
 import { t, fn } from './theme.js';
@@ -739,7 +739,9 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
   const leftPad = panelOpen
     ? Math.max(1, Math.floor((textArea - width) / 2))
     : Math.max(0, Math.floor((cols() - width) / 2));
-  const topPad = Math.max(0, Math.floor((rows() - (page + chromeH)) / 2));
+  // vertical centering only for plain reading: while word-select/panel UI is
+  // active the text must stay put on screen (no padding shift under the eyes)
+  const topPad = panelOpen || mode === 'word' ? 0 : Math.max(0, Math.floor((rows() - (page + chromeH)) / 2));
 
   useEffect(() => {
     if (mode !== 'word') return;
@@ -750,7 +752,12 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
 
   useEffect(() => {
     if (mode !== 'word') return;
-    setWordCursor(cursorAtOrdinal(lines, prevOrdinal));
+    // reflow (panel opened → narrower column, width/font change): keep the
+    // watched word at the same on-screen slot — the view must never jump back
+    // toward the start of the chunk
+    const re = cursorAtOrdinal(lines, prevOrdinal);
+    setWordCursor(re);
+    setLineOff(reflowAnchor(wordCursor.line, lineOff, page, re.line));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [width]);
 
