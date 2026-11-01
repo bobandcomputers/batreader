@@ -325,8 +325,9 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     // panel open: [ ] walk senses; PgUp/PgDn (or J/K) scroll the panel body —
     // ↑↓ still move the word cursor to select the next word without closing
     if (panel && panel.kind === 'entry' && (input === '[' || input === ']')) {
-      const max = panel.result.entry!.senses.length - 1;
-      setPanel({ ...panel, senseIdx: Math.max(0, Math.min(max, panel.senseIdx + (input === ']' ? 1 : -1))) });
+      const count = Array.isArray(panel.result.entry!.senses) ? panel.result.entry!.senses.length : 0;
+      if (!count) return;
+      setPanel({ ...panel, senseIdx: Math.max(0, Math.min(count - 1, panel.senseIdx + (input === ']' ? 1 : -1))) });
       setPanelScroll(0);
       return;
     }
@@ -800,7 +801,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
           {t.dim(HINTS)}
         </Text>
       </Box>
-      {mode === 'notebook' && notebook && <NotebookOverlay />}
+      {mode === 'notebook' && notebook && <ErrorBarrier label="vocabulary"><NotebookOverlay /></ErrorBarrier>}
       {mode === 'note-input' && (
         <Box flexDirection="column">
           <Text>{t.rule(rule)}</Text>
@@ -808,8 +809,8 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
           <Text>{t.dim(' ⏎ save · esc cancel')}</Text>
         </Box>
       )}
-      {(mode === 'toc' || mode === 'marks' || mode === 'theme' || mode === 'font') && <Picker mode={mode} tick={themeTick} />}
-      {mode === 'help' && <HelpOverlay win={helpWin} />}
+      {(mode === 'toc' || mode === 'marks' || mode === 'theme' || mode === 'font') && <ErrorBarrier label="picker"><Picker mode={mode} tick={themeTick} /></ErrorBarrier>}
+      {mode === 'help' && <ErrorBarrier label="help"><HelpOverlay win={helpWin} /></ErrorBarrier>}
     </>
   );
 
@@ -819,7 +820,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
       <Box flexDirection="row">
         <Box flexDirection="column" width={width + 2} paddingLeft={leftPad}>{inner}</Box>
         <Box flexDirection="column" width={panelW} paddingLeft={1}>
-          <LookupPanel />
+          <ErrorBarrier label="lookup panel"><LookupPanel /></ErrorBarrier>
         </Box>
       </Box>
     );
@@ -951,8 +952,9 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     return Math.max(0, buildPanelLines().length - panelHeight());
   }
 
-  function lookupWrap(txt: string, pw: number): string[] {
-    return wrapText(txt.replace(/\s+/g, ' '), pw);
+  function lookupWrap(txt: string | undefined, pw: number): string[] {
+    const safe = typeof txt === 'string' ? txt : txt === undefined || txt === null ? '' : String(txt);
+    return wrapText(safe.replace(/\s+/g, ' '), pw);
   }
 
   function buildPanelLines(): string[] {
@@ -966,18 +968,21 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     if (panel.kind === 'notfound') {
       out.push(t.warning(` “${trunc(panel.word, pw - 4)}”`));
       if (panel.note) lookupWrap(panel.note, pw - 2).forEach((l) => out.push(t.dim(` ${l}`)));
+      else out.push(t.dim(' no definition found for this word'));
       return out;
     }
     const entry = panel.result.entry!;
-    const senses = entry.senses?.length ? entry.senses : [{ pos: '', definition: '(entry has no usable definition)' }];
-    const sense = senses[Math.min(panel.senseIdx, senses.length - 1)]!;
+    const rawSenses: unknown = entry.senses;
+    const senses: Array<{ pos?: string; definition?: string; examples?: string[]; synonyms?: string[]; }> =
+      Array.isArray(rawSenses) ? rawSenses as never[] : [{ definition: '(entry has no usable definition)' }];
+    const sense = senses[Math.max(0, Math.min(panel.senseIdx, senses.length - 1))] ?? senses[0]!;
 
     // word head — can be long; wrap it too so nothing is clipped
-    const headText = trunc(panel.word, pw) + (entry.phonetic ? `  ${entry.phonetic}` : '');
+    const headText = trunc(panel.word, pw) + (typeof entry.phonetic === 'string' ? `  ${entry.phonetic}` : '');
     out.push(t.label(headText));
-    out.push(t.dim(` ${entry.lemma}`));
-    if (sense.pos) out.push(t.accent(` ${sense.pos}`));
-    out.push(t.text(` ${sense.definition}`));
+    out.push(t.dim(` ${typeof entry.lemma === 'string' ? entry.lemma : ''}`));
+    if (typeof sense.pos === 'string') out.push(t.accent(` ${sense.pos}`));
+    out.push(t.text(` ${typeof sense.definition === 'string' ? sense.definition : '(definition missing)'}`));
 
     if (sense.examples?.length) {
       out.push('');
@@ -1072,3 +1077,20 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
 
 function SECLEN(sections: DocSection[]): number { return Math.max(1, sections.length); }
 function trunc(s: string, n: number): string { return s.length > n ? s.slice(0, Math.max(1, n - 1)) + '…' : s; }
+
+/**
+ * Render barrier: an overlay that throws (bad data shape, unexpected dictionary
+ * payload) degrades to a themed error row. Without this, Ink crashes and the
+ * alternate screen freezes at the last good frame — the reader looks dead but
+ * no error is ever visible.
+ */
+class ErrorBarrier extends React.Component<{ label: string; children: React.ReactNode }, { err: string | null }> {
+  readonly state: { err: string | null } = { err: null };
+  static getDerivedStateFromError(e: unknown): { err: string } {
+    return { err: e instanceof Error ? e.message.slice(0, 140) : String(e) };
+  }
+  render(): React.ReactNode {
+    if (this.state.err) return <Text>{t.error(` ${this.props.label}: ${this.state.err} — esc recovers`)}</Text>;
+    return this.props.children;
+  }
+}
