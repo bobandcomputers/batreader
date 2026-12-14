@@ -4,75 +4,85 @@
  * in-book search (/), navigable TOC (t) and bookmarks ('), opt-in OCR (O).
  */
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Text, useInput, type Key } from 'ink';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Box, Text, useInput, useIsScreenReaderEnabled, useWindowSize, type Key } from 'ink';
+import { stripVTControlCharacters } from 'node:util';
+import sliceAnsi from 'slice-ansi';
+import { tail, truncVisual, visualWidth } from '../util/text.js';
 import type { ReaderDocument, DocSection } from '../reader/doc-model.js';
 import { stableIdFor } from '../reader/doc-model.js';
 import { layoutSection, wrapText } from '../reader/layout.js';
 import { findMatches, type BookMatch } from '../reader/search.js';
 import { loadConfig } from '../config.js';
-import { THEMES, getThemeName, setActiveTheme, defaultThemeForTerminal } from './theme.js';
+import { THEMES, getThemeName, setActiveTheme, themeNamesGrouped, currentBg } from './theme.js';
 import { loadPrefs, savePrefs } from '../reader/prefs.js';
 import { listSystemFonts, applyTerminalFont, fontSwitchSupported, type RankedFont } from '../reader/fonts.js';
 import { tokenizeLines, previousTokens, type RsvpToken } from '../reader/speed.js';
-import { lookup } from '../dict/service.js';
+import { detectPhrases, lookup } from '../dict/service.js';
 import { explainInContext } from '../dict/context.js';
+import { fetchFarsi } from '../dict/farsi.js';
 import { loadVocabulary, saveVocabEntry, removeVocabEntry, setVocabNote, type VocabEntry } from '../dict/notebook.js';
 import { sentenceForOccurrence, nthOccurrenceBefore, paragraphOf, wordsOfLine, type LineWord } from '../dict/words.js';
 import { cleanWordToken } from '../dict/lemmatize.js';
 import type { ContextAnalysis } from '../dict/types.js';
-import { clampCursor, moveWordCursor, ordinalOf, cursorAtOrdinal, firstLookupableFrom, wordAt, neighborsOf, reflowAnchor, type WordCursor, type PanelState } from './word-lookup.js';
+import { moveWordCursor, findWordOnPage, firstLookupableFrom, wordAt, neighborsOf, reflowAnchor, reflowLine, reflowWord, revealExplainScroll, type WordCursor, type PanelState } from './word-lookup.js';
+import { frameBottom, frameRow, frameTop } from './frame.js';
+import { padRow } from './overlay.js';
+import { LibraryWindow, windowSize } from './library-window.js';
+import { center, hints, oneLine } from './shelf.js';
+import { commandRow, headingIndent, pageLayout, pageRow, placeBudget, readingPlace, runningHead, speedRows, type Command } from './reader-page.js';
+import { shortcutRows } from './shortcuts.js';
+import { Sidebar, entryCovers, type SidebarEntry } from './sidebar.js';
+import { getMouseRouter, type MouseEvent } from './mouse.js';
 import { printableChunk } from './input-text.js';
-import { Spinner } from './spinner.js';
-import { t, fn } from './theme.js';
-import { loadProgress, saveProgress, type Bookmark } from '../reader/persistence.js';
+import { t } from './theme.js';
+import { loadProgress, saveProgress, readingPercent, type Bookmark, type ProgressLocation, type SectionProgress } from '../reader/persistence.js';
 
 export interface ReaderProps {
   doc: ReaderDocument;
   fingerprint: string;
   onExit: () => void;
+  backToLibrary?: boolean;
+  /** Older library entries may have a section but no detailed progress record. */
+  lastSectionIdx?: number;
+  /** Books open with chapters hidden unless explicitly requested. */
+  initialSidebarOpen?: boolean;
 }
 
 type Mode = 'read' | 'search' | 'toc' | 'marks' | 'theme' | 'font' | 'rsvp' | 'word' | 'notebook' | 'note-input' | 'help';
 type OcrState = 'idle' | 'running' | 'unavailable' | 'failed' | 'done';
 
-const W_MIN = 40;
-const PICK_MIN = 6;
-/** Picker/list window: all the height the terminal can give after reader chrome. */
-const PICK_WINDOW = (): number => Math.max(PICK_MIN, (process.stdout.rows ?? 40) - 10);
-/** Help overlay: denser chrome than pickers (heading is inline). */
-const helpHeight = (): number => Math.max(8, (process.stdout.rows ?? 40) - 8);
-
-export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit }: ReaderProps): React.ReactElement {
-  const cols = (): number => process.stdout.columns ?? 100;
-  const rows = (): number => process.stdout.rows ?? 40;
+type ScrollAnimation = { direction: -1 | 1; remaining: number; timer: ReturnType<typeof setTimeout> | null };
+export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit, backToLibrary, initialSidebarOpen, lastSectionIdx }: ReaderProps): React.ReactElement {
+  const { columns: cols, rows } = useWindowSize();
+  const screenReader = useIsScreenReaderEnabled();
   const [panel, setPanel] = useState<PanelState | null>(null);
   const [panelScroll, setPanelScroll] = useState(0);
-  const [widthFrac, setWidthFrac] = useState(0.66); // column width as a fraction of the terminal — survives font-size changes
-  // relational: recomputed every render from the live terminal size, so
-  // centering stays correct after font changes or window resizes.
-  // With the dictionary panel open: split layout — text left, panel right.
-  const panelOpen = Boolean(panel);
-  const panelW = panelOpen ? Math.max(26, Math.min(46, Math.round(cols() * 0.34))) : 0;
-  const textArea = cols() - (panelOpen ? panelW + 2 : 0);
-  const width = panelOpen
-    ? Math.max(24, Math.min(Math.round(cols() * widthFrac), textArea - 2))
-    : Math.max(W_MIN, Math.min(Math.round(cols() * widthFrac), cols() - 2));
-  const [secIdx, setSecIdx] = useState(0);
-  const [lineOff, setLineOff] = useState(0);
+  const [sidebarOpen, setSidebarOpen] = useState(initialSidebarOpen ?? false);
+  const [sidebarScroll, setSidebarScroll] = useState(0);
+  const [mouseOn, setMouseOn] = useState(true);
+  const [sectionProgress, setSectionProgress] = useState<Record<string, SectionProgress>>({});
+  const [widthFrac, setWidthFrac] = useState(() => Math.min(0.66, 77 / cols));
+  const [focus, setFocus] = useState(false);
+  const [readSection, setSecIdx] = useState(0);
+  const [readLine, setLineOff] = useState(0);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [notice, setNotice] = useState('');
   const [mode, setMode] = useState<Mode>('read');
   const [searchBuf, setSearchBuf] = useState('');
+  const [query, setQuery] = useState('');
+  const [wordBuf, setWordBuf] = useState(''); // word-select typeahead buffer
+  const [farsiOn, setFarsiOn] = useState(false);
   const [matches, setMatches] = useState<BookMatch[]>([]);
   const [matchIdx, setMatchIdx] = useState(0);
   const [pickIdx, setPickIdx] = useState(0);
-  const [themeTick, setThemeTick] = useState(0);
+  const [themeBase, setThemeBase] = useState<string | null>(null); // theme active before live preview
+  const [, setThemeTick] = useState(0);
   const [fontList, setFontList] = useState<RankedFont[] | null | undefined>(undefined); // undefined = not loaded
   const [fontPt, setFontPt] = useState<number | undefined>(undefined);
   const [ocrDoc, setOcrDoc] = useState<ReaderDocument | null>(null);
   const [ocrState, setOcrState] = useState<OcrState>('idle');
-  const [rsvp, setRsvp] = useState<{ secIdx: number; tokens: RsvpToken[]; i: number; playing: boolean } | null>(null);
+  const [rsvp, setRsvp] = useState<{ secIdx: number; tokens: RsvpToken[]; i: number; playing: boolean; textWidth: number } | null>(null);
   const [wpm, setWpm] = useState(400);
   const [autoScroll, setAutoScroll] = useState(false);
   const [lps, setLps] = useState(6);
@@ -81,31 +91,35 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
   const [analysisNote, setAnalysisNote] = useState<string | undefined>(undefined);
   const [notebook, setNotebook] = useState<{ entries: VocabEntry[]; idx: number; detail: VocabEntry | null } | null>(null);
   const [noteBuf, setNoteBuf] = useState('');
+  const [detailScroll, setDetailScroll] = useState(0);
   const lookupSeq = useRef(0);
+  const scrollAnimationRef = useRef<ScrollAnimation | null>(null);
+  const helpReturnModeRef = useRef<Mode>('read');
+  const [helpScroll, setHelpScroll] = useState(0);
 
+  const quiet = focus && (mode === 'read' || mode === 'help') && !autoScroll;
+  const layout = pageLayout(cols, rows, widthFrac, sidebarOpen && !focus && !screenReader, !!panel, quiet);
+  const { margin, railWidth, sbW, panelW, popupLookup, frameLeft, frameW, frameH, textW, gutter, header, footer, padding, page, contentTop } = layout;
   const doc = ocrDoc ?? sourceDoc;
   const fingerprint = ocrDoc ? sourceFingerprint + '#ocr' : sourceFingerprint;
 
   const sections = doc.sections;
+  // Timed tokens refer to lines at the width where playback began. Keep those
+  // references stable until we return to the full page, even after a resize.
+  const secIdx = rsvp?.secIdx ?? readSection;
+  const lineOff = rsvp?.tokens[rsvp.i]?.lineIdx ?? readLine;
+  const sourceWidth = rsvp?.textWidth ?? textW;
   const sec: DocSection | undefined = sections[Math.min(secIdx, Math.max(0, sections.length - 1))];
-  const lines = useMemo(() => (sec ? layoutSection(sec, width) : []), [sec, width]);
-  // page height is computed in the render block below, from live terminal size + chrome
+  const currentChapter = doc.toc.findIndex((entry, i) =>
+    entry.sectionIdx <= secIdx && secIdx < (doc.toc[i + 1]?.sectionIdx ?? sections.length));
+  const lines = useMemo(() => (sec ? layoutSection(sec, sourceWidth) : []), [sec, sourceWidth]);
+  const firstLine = Math.min(lineOff, Math.max(0, lines.length - page));
 
-  // Reader Focus (guide §10): a dedicated buffer so chunks always fit the
-  // available height without scrolling the terminal — at any font size.
-  // Entering clears it; resizing (font change, zoom) re-fits; exiting
-  // restores the previous screen exactly.
   useEffect(() => {
-    const stdout = process.stdout;
-    if (!stdout.isTTY) return;
-    stdout.write('\x1b[?1049h\x1b[2J\x1b[H');
-    const onResize = (): void => { stdout.write('\x1b[2J\x1b[H'); };
-    stdout.on('resize', onResize);
-    return () => {
-      stdout.removeListener('resize', onResize);
-      stdout.write('\x1b[?1049l\x1b[2J\x1b[H');
-    };
-  }, []);
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(''), 3200);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   // keep the reading anchor inside the section after a reflow (font/width change)
   useEffect(() => {
@@ -119,159 +133,281 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
       const prefs = await loadPrefs();
       const cfg = await loadConfig();
       if (done) return;
-      // saved preference wins ('auto' = detect), then config, then terminal detection
-      if (prefs.theme === 'auto') setActiveTheme(defaultThemeForTerminal());
-      else if (prefs.theme && setActiveTheme(prefs.theme)) setThemeTick((x) => x + 1);
+      // theme: the user's saved pick wins, then config; no system detection —
+      // a stale 'auto' from an older prefs file is ignored (light default stays)
+      if (prefs.theme && prefs.theme !== 'auto' && setActiveTheme(prefs.theme)) setThemeTick((x) => x + 1);
       else if (cfg.reader.theme && setActiveTheme(cfg.reader.theme)) setThemeTick((x) => x + 1);
-      else if (setActiveTheme(defaultThemeForTerminal())) setThemeTick((x) => x + 1);
       if (prefs.wpm && prefs.wpm >= 100) setWpm(prefs.wpm);
       if (prefs.scrollLps && prefs.scrollLps >= 2) setLps(prefs.scrollLps);
       if (prefs.fontPt && prefs.fontPt >= 6) setFontPt(prefs.fontPt);
+      setFarsiOn(prefs.farsi ?? cfg.dict.farsi);
+      if (typeof prefs.mouse === 'boolean') setMouseOn(prefs.mouse);
       const rec = await loadProgress(sourceDoc.bookId);
       if (done) return;
       if (rec) {
         setBookmarks(rec.bookmarks ?? []);
-        if (rec.prefs?.columnFrac) setWidthFrac(Math.max(0.35, Math.min(0.95, rec.prefs.columnFrac)));
-        else if (rec.prefs?.columnWidth) setWidthFrac(Math.max(0.35, Math.min(0.95, rec.prefs.columnWidth / 100)));
-        const idx = sections.findIndex((s) => s.stableId === rec.location.sectionId);
-        if (idx >= 0) {
+        setSectionProgress(rec.sections ?? {});
+        const savedFraction = rec.prefs?.columnFrac ?? (rec.prefs?.columnWidth ? rec.prefs.columnWidth / 100 : widthFrac);
+        const fraction = Math.max(0.35, Math.min(0.95, savedFraction));
+        setWidthFrac(fraction);
+        const sameBook = rec.fingerprint === fingerprint;
+        const idx = rec.location.sectionId
+          ? sections.findIndex((s) => s.stableId === rec.location.sectionId)
+          : rec.location.sectionIdx;
+        if (sections[idx]) {
           setSecIdx(idx);
-          setLineOff(Math.max(0, rec.location.lineOff));
-          setNotice(rec.fingerprint === fingerprint ? 'progress restored' : 'content changed — resumed at section start');
+          const width = pageLayout(cols, rows, fraction, sidebarOpen && !screenReader, false, false).textW;
+          setLineOff(sameBook ? savedLine(sections[idx], rec.location, width) : 0);
+          if (!sameBook) setNotice('Content changed. Resumed at section start.');
+        } else if (sameBook && sections[rec.location.sectionIdx]) {
+          // The same file may be divided into different chunks by a newer parser.
+          setSecIdx(rec.location.sectionIdx);
+          setNotice('Resumed at the saved section');
         } else {
-          setNotice('content changed — previous position no longer exists');
+          setNotice('The saved section is missing from this edition.');
         }
+      } else if (lastSectionIdx !== undefined && lastSectionIdx > 0 && sections[lastSectionIdx]) {
+        setSecIdx(lastSectionIdx);
+        setNotice('Resumed at the saved section');
       }
     })();
     return () => { done = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceDoc.bookId]);
 
-  // debounced autosave
+  // debounced autosave. The interval must be created ONCE: keying it on scroll
+  // state resets the 10 s timer on every re-render, and during auto-scroll/
+  // smooth scroll the view re-renders many times per second — the save would
+  // never fire. persistNow reads the latest state through the ref instead.
+  const autosaveRef = useRef<() => void>(() => {});
+  autosaveRef.current = persistNow;
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (!sec) return;
-      saveProgress({ bookId: doc.bookId, format: doc.format, fingerprint, location: { sectionId: sec.stableId, sectionIdx: secIdx, lineOff }, bookmarks, prefs: { columnFrac: widthFrac }, updatedAt: Date.now() });
-    }, 10_000);
+    const timer = setInterval(() => autosaveRef.current(), 10_000);
     return () => clearInterval(timer);
-  }, [secIdx, lineOff, width, bookmarks, fingerprint, sec, doc.bookId, doc.format]);
+  }, []);
 
-  // word cursor: ordinal captured per render so a reflow (font/width change)
-  // can re-anchor the SAME word; visibility is enforced continuously
-  const cursorOrdinalRef = useRef(0);
-  const cursorOrdinal = mode === 'word' ? ordinalOf(lines, wordCursor) : cursorOrdinalRef.current;
-  const prevOrdinalRef = useRef(cursorOrdinal);
-  const prevOrdinal = prevOrdinalRef.current;
-  prevOrdinalRef.current = cursorOrdinal;
+  const sidebarEntries: SidebarEntry[] = useMemo(() => {
+    if (doc.format === 'pdf') {
+      // chapters from the PDF's outline (open.ts fills doc.toc): one row per
+      // chapter, covering its page range — never a wall of page rows
+      if (doc.toc.length >= 2) {
+        return doc.toc.map((e, i) => ({
+          sectionIdx: e.sectionIdx,
+          endSectionIdx: (doc.toc[i + 1]?.sectionIdx ?? sections.length) - 1,
+          title: e.title,
+          level: 0,
+          pct: null,
+        }));
+      }
+      // no structure at all: collapsed page ranges (aim ~≤24 rows), still
+      // one click to jump, current range starred — labeled with REAL page
+      // numbers via each chunk's page/pageEnd, not row indices
+      const size = Math.max(5, Math.min(25, Math.ceil(sections.length / 20)));
+      const out: SidebarEntry[] = [];
+      for (let start = 0; start < sections.length; start += size) {
+        const end = Math.min(sections.length, start + size) - 1;
+        const firstPage = sections[start]!.page ?? start + 1;
+        const lastPage = sections[end]!.pageEnd ?? sections[end]!.page ?? end + 1;
+        out.push({ sectionIdx: start, endSectionIdx: end, title: `Pages ${firstPage}–${lastPage}`, level: 0, pct: null });
+      }
+      return out;
+    }
+    // EPUB/TXT sections: rows for the sections that HAVE a title (from the
+    // parser or the TOC), each covering the run of untitled sections that
+    // follows it — the untitled filler spine files (covers, colophon, image
+    // pages) must never become a wall of "Part N" rows. With no structure at
+    // all and many sections, collapse into ranges like the PDF path does.
+    const tocBySection = new Map(doc.toc.map((e) => [e.sectionIdx, e.title]));
+    const titleOf = (s: DocSection, i: number): string | undefined => tocBySection.get(i) ?? s.title;
+    const titledIdx = sections.map((s, i) => (titleOf(s, i) ? i : -1)).filter((i) => i >= 0);
+    if (titledIdx.length >= 2) {
+      const out: SidebarEntry[] = [];
+      // sections before the first titled one (cover, copyright…) — one row
+      if (titledIdx[0]! > 0) {
+        out.push({ sectionIdx: 0, endSectionIdx: titledIdx[0]! - 1, title: `Sections 1–${titledIdx[0]}`, level: 0, pct: null });
+      }
+      titledIdx.forEach((idx, n) => {
+        const end = (n + 1 < titledIdx.length ? titledIdx[n + 1]! : sections.length) - 1;
+        const s = sections[idx]!;
+        out.push({
+          sectionIdx: idx,
+          endSectionIdx: end,
+          title: titleOf(s, idx)!,
+          level: s.kind === 'heading' ? 1 : 0,
+          pct: null,
+        });
+      });
+      return out;
+    }
+    if (sections.length > 24) {
+      const size = Math.max(5, Math.min(25, Math.ceil(sections.length / 20)));
+      const out: SidebarEntry[] = [];
+      for (let start = 0; start < sections.length; start += size) {
+        const end = Math.min(sections.length, start + size) - 1;
+        out.push({ sectionIdx: start, endSectionIdx: end, title: `Sections ${start + 1}–${end + 1}`, level: 0, pct: null });
+      }
+      return out;
+    }
+    return sections.map((s, i) => ({
+      sectionIdx: i,
+      title: titleOf(s, i) ?? (s.kind === 'implicit' ? `Part ${i + 1}` : `Section ${i + 1}`),
+      level: s.kind === 'heading' ? 1 : 0,
+      pct: null,
+    }));
+  }, [doc, sections]);
 
+  const currentEntry = sidebarEntries.findIndex(entry => entryCovers(entry, secIdx));
+  function openContents(): void {
+    if (!sidebarEntries.length) { setNotice('No sections in this book.'); return; }
+    setPickIdx(Math.max(0, currentEntry));
+    setMode('toc');
+  }
+
+  function openHelp(): void {
+    stopSmoothScroll();
+    if (mode !== 'help') helpReturnModeRef.current = mode;
+    setHelpScroll(0);
+    setMode('help');
+  }
 
   useInput((input, key) => {
+    const isReadScroll = mode === 'read' && (key.upArrow || key.downArrow || key.pageUp || key.pageDown || input === 'j' || input === 'k' || input === 'b' || input === ' ');
+    if (!isReadScroll) stopSmoothScroll();
+    if (mode === 'help') {
+      if (key.escape || input === '?') { setMode(helpReturnModeRef.current); return; }
+      const step = key.pageUp || key.pageDown ? helpPage : 1;
+      if (key.upArrow || input === 'k' || key.pageUp) setHelpScroll(Math.max(0, helpStart - step));
+      if (key.downArrow || input === 'j' || key.pageDown) setHelpScroll(Math.min(helpMax, helpStart + step));
+      return;
+    }
+    // Search and note fields must accept '?' as ordinary text. All other
+    // navigable reader screens can open help and return to their prior state.
+    if (input === '?' && mode !== 'search' && mode !== 'note-input') { openHelp(); return; }
     if (mode === 'rsvp') return rsvpInput(input, key);
     if (mode === 'search') return searchInput(input, key);
     if (mode === 'word') return wordInput(input, key);
     if (mode === 'notebook') return notebookInput(input, key);
     if (mode === 'note-input') return noteInput(input, key);
     if (mode === 'toc' || mode === 'marks' || mode === 'theme' || mode === 'font') return pickerInput(input, key);
-    if (mode === 'help') {
-      if (key.escape || input === 'q' || input === '?') { setMode('read'); return; }
-      if (key.upArrow || input === 'k') { setPickIdx((i) => Math.max(0, i - 1)); return; }
-      if (key.downArrow || input === 'j') { setPickIdx((i) => i + 1); return; }
-      if (key.pageUp) { setPickIdx((i) => Math.max(0, i - helpHeight())); return; }
-      if (key.pageDown) { setPickIdx((i) => i + helpHeight()); return; }
-      return;
-    }
 
+    if (key.escape && query) { setQuery(''); setMatches([]); setNotice(''); return; }
     if (input === 'q' || key.escape) { persistNow(); onExit(); return; }
-    if (key.upArrow || input === 'k') {
-      if (autoScroll) { setLps((l) => Math.min(20, l + 1)); return; }
-      back(1);
-      return;
-    }
-    if (key.downArrow || input === 'j') {
-      if (autoScroll) { setLps((l) => Math.max(2, l - 1)); return; }
-      advance(1);
+    if (input === 'z') { setFocus(value => !value); setNotice(''); return; }
+    if (key.upArrow || key.downArrow || input === 'j' || input === 'k') {
+      const up = key.upArrow || input === 'k';
+      if (autoScroll) {
+        const speed = Math.min(20, Math.max(2, lps + (up ? 1 : -1)));
+        setLps(speed);
+        savePrefs({ scrollLps: speed });
+      } else smoothScrollBy((up ? -1 : 1) * (key.upArrow || key.downArrow ? 3 : 1));
       return;
     }
     if (key.pageDown || input === ' ') {
-      if (autoScroll) { setAutoScroll(false); setNotice(`auto-scroll paused at ${lps} lines/s — S resumes`); return; }
-      advance(page);
+      if (autoScroll) { setAutoScroll(false); setNotice(`Auto-scroll paused at ${lps} lines/s. S resumes.`); return; }
+      smoothScrollBy(page);
       return;
     }
-    if (key.pageUp || input === 'b') { back(page); return; }
-    if (input === '[' || key.leftArrow) { setWidthFrac((f) => Math.max(0.35, f - 0.08)); setMatches([]); }
-    if (input === ']' || key.rightArrow) { setWidthFrac((f) => Math.min(0.95, f + 0.08)); setMatches([]); }
-    if (input === 't') { if (doc.toc.length) { setMode('toc'); setPickIdx(0); } else setNotice('no table of contents in this document'); }
-    if (input === '<') { setSecIdx((i) => Math.max(0, i - 1)); setLineOff(0); }
-    if (input === '>') { setSecIdx((i) => Math.min(sections.length - 1, i + 1)); setLineOff(0); }
-    if (input === 'G') { setSecIdx(sections.length - 1); setLineOff(0); }
-    if (input === 'g') { setSecIdx(0); setLineOff(0); }
-    if (input === 'm') bookmark();
-    if (input === "'") { if (bookmarks.length) { setMode('marks'); setPickIdx(0); } else setNotice('no bookmarks yet — m sets one'); }
-    if (input === '/') { setMode('search'); setSearchBuf(''); }
+    if (key.pageUp || input === 'b') { smoothScrollBy(-page); return; }
+    // frac stays raw in state (clamp happens at width computation) so narrowing
+    // at the floor and widening back — or the reverse — returns the exact width
+    if (input === '[' || key.leftArrow) setWidthFrac((f) => f - 0.08);
+    if (input === ']' || key.rightArrow) setWidthFrac((f) => f + 0.08);
+    if (input === 't') { openContents(); return; }
+    if (input === '<') return jumpToSection(secIdx - 1);
+    if (input === '>') return jumpToSection(secIdx + 1);
+    if (input === 'G') return jumpToSection(sections.length - 1);
+    if (input === 'g') return jumpToSection(0);
+    if (input === 'c') {
+      if (layout.canShowSidebar && !screenReader) {
+        setSidebarOpen(!sbW); setFocus(false);
+      } else openContents();
+      return;
+    }
+    if (input === 'm') {
+      const next = !mouseOn;
+      setMouseOn(next);
+      savePrefs({ mouse: next });
+      setNotice(next
+        ? 'Mouse on. Click to translate. Shift+drag selects text.'
+        : 'Mouse off. Drag to select text.');
+      return;
+    }
+    if (input === 'M') bookmark();
+    if (input === "'") { if (bookmarks.length) { setMode('marks'); setPickIdx(0); } else setNotice('Press M to add a bookmark.'); }
+    if (input === '/') { setMode('search'); setSearchBuf(''); setNotice(''); }
     if (input === 'n') jumpMatch(1);
     if (input === 'N') jumpMatch(-1);
     if (input === '+' || input === '=') void changeFontSize(1);
     if (input === '-' || input === '_') void changeFontSize(-1);
-    if (input === 'T') { setMode('theme'); setPickIdx(0); }
+    if (input === 'T') {
+      // live-preview picker: cursor starts on the active theme; moving applies
+      // the theme under the cursor immediately, ⏎ keeps it, esc reverts
+      setThemeBase(getThemeName());
+      setPickIdx(Math.max(0, themeNamesGrouped().ordered.indexOf(getThemeName())));
+      setMode('theme');
+    }
     if (input === 'F') { setMode('font'); setPickIdx(0); void ensureFontList(); }
-    if (input === 'w') { setPanel(null); setAnalysis(null); setAnalysisNote(undefined); setWordCursor(enterWordModeAtVisible()); setMode('word'); setNotice('word select — ←→ words · ↑↓ lines · ⏎ lookup · e explain · esc back'); }
+    if (input === 'w' || input === 'f') {
+      const cursor = firstLookupableFrom(lines, firstLine);
+      if (!cursor) { setNotice('No words to select here.'); return; }
+      setPanel(null); setAnalysis(null); setAnalysisNote(undefined); setWordCursor(cursor); setWordBuf(''); setMode('word'); setNotice('');
+    }
     if (input === 'V') { void openNotebook(); }
     if (input === 'R') startRsvp();
     if (input === 'S') {
-      setAutoScroll((on) => {
-        setNotice(on ? 'auto-scroll off' : `auto-scroll on — ${lps} lines/s · ↑↓ speed · space pauses`);
-        return !on;
-      });
+      const next = !autoScroll;
+      setAutoScroll(next);
+      setNotice(next ? '' : 'Auto-scroll off');
+      return;
     }
     if (input === 'O') void startOcr();
-    if (input === '?') { setMode('help'); setPickIdx(0); return; }
   });
 
   /* ---- fast reading: RSVP + paced auto-scroll ---- */
 
-  function buildTokensFor(fromSec: number, fromLine: number): { secIdx: number; tokens: RsvpToken[] } | null {
+  function buildTokensFor(fromSec: number, fromLine: number) {
     for (let s = Math.max(0, fromSec); s < sections.length; s++) {
-      const tokens = tokenizeLines(layoutSection(sections[s], width), s === fromSec ? fromLine : 0);
-      if (tokens.length) return { secIdx: s, tokens };
+      const tokens = tokenizeLines(layoutSection(sections[s], textW), s === fromSec ? fromLine : 0);
+      if (tokens.length) return { secIdx: s, tokens, textWidth: textW };
     }
     return null;
   }
 
   function startRsvp(): void {
-    if (sections.length === 0) { setNotice('nothing to speed-read in this document'); return; }
+    if (sections.length === 0) { setNotice('No text to read.'); return; }
     const built = buildTokensFor(secIdx, lineOff);
-    if (!built) { setNotice('end of book — nothing left to speed-read'); return; }
+    if (!built) { setNotice('No text left to read.'); return; }
     setAutoScroll(false);
-    setRsvp({ secIdx: built.secIdx, tokens: built.tokens, i: 0, playing: true });
+    setRsvp({ ...built, i: 0, playing: true });
     setMode('rsvp');
-    setNotice(`rsvp from section ${built.secIdx + 1} — ${wpm} wpm · space pauses · esc returns to text`);
+    setNotice('');
   }
 
   function exitRsvp(end = false): void {
-    if (rsvp) {
-      const tok = rsvp.tokens[rsvp.i];
-      if (tok) { setSecIdx(rsvp.secIdx); setLineOff(tok.lineIdx); }
-      else if (end) setSecIdx(Math.max(0, sections.length - 1));
-    }
+    setSecIdx(secIdx);
+    setLineOff(sec && sourceWidth !== textW ? reflowLine(lines, layoutSection(sec, textW), lineOff) : lineOff);
     setRsvp(null);
     setMode('read');
-    if (end) setNotice('reached end of book — reading position kept at the last section');
-    savePrefs({ wpm });
+    if (end) setNotice('End of book.');
   }
 
   function rsvpInput(input: string, key: Key): void {
     if (key.escape || input === 'q') { exitRsvp(); return; }
     if (input === ' ') { setRsvp((r) => (r ? { ...r, playing: !r.playing } : r)); return; }
-    if (key.upArrow) { setWpm((w) => { const n = Math.min(1200, w + 25); savePrefs({ wpm: n }); return n; }); return; }
-    if (key.downArrow) { setWpm((w) => { const n = Math.max(100, w - 25); savePrefs({ wpm: n }); return n; }); return; }
+    if (key.upArrow || key.downArrow) {
+      const speed = Math.max(100, Math.min(1200, wpm + (key.upArrow ? 25 : -25)));
+      setWpm(speed);
+      savePrefs({ wpm: speed });
+      return;
+    }
     if (input === '+' || input === '=') void changeFontSize(1);
     if (input === '-' || input === '_') void changeFontSize(-1);
     if (key.rightArrow) {
       setRsvp((r) => {
         if (!r) return r;
-        if (r.i + 1 < r.tokens.length) return { ...r, i: r.i + 1 };
+        if (r.i + 1 < r.tokens.length) return { ...r, i: r.i + 1, playing: false };
         const built = buildTokensFor(r.secIdx + 1, 0);
-        return built ? { secIdx: built.secIdx, tokens: built.tokens, i: 0, playing: false } : r;
+        return built ? { ...built, i: 0, playing: false } : r;
       });
       return;
     }
@@ -280,8 +416,8 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
         if (!r) return r;
         if (r.i > 0) return { ...r, i: r.i - 1, playing: false };
         // at the section's first word: jump back into the previous section's tail
-        const back = previousTokens(sections, width, r.secIdx, layoutSection);
-        return back ? { secIdx: back.secIdx, tokens: back.tokens, i: back.tokens.length - 1, playing: false } : r;
+        const back = previousTokens(sections, textW, r.secIdx, layoutSection);
+        return back ? { ...back, textWidth: textW, i: back.tokens.length - 1, playing: false } : r;
       });
       return;
     }
@@ -297,108 +433,157 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
         setRsvp({ ...rsvp, i: rsvp.i + 1 });
       } else {
         const built = buildTokensFor(rsvp.secIdx + 1, 0);
-        if (built) setRsvp({ secIdx: built.secIdx, tokens: built.tokens, i: 0, playing: true });
+        if (built) setRsvp({ ...built, i: 0, playing: true });
         else exitRsvp(true);
       }
     }, Math.max(40, (60_000 / wpm) * tok.pause));
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, rsvp, wpm, width, sections]);
+  }, [mode, rsvp, wpm, textW, sections]);
 
   // paced auto-scroll: advance one line every 1000/lps ms, wrapping across sections
   const advanceRef = useRef(advance);
   advanceRef.current = advance;
+  const backRef = useRef(back);
+  backRef.current = back;
   useEffect(() => {
     if (!autoScroll || mode !== 'read') return;
     const iv = setInterval(() => advanceRef.current(1), Math.max(30, Math.round(1000 / lps)));
     return () => clearInterval(iv);
   }, [autoScroll, mode, lps]);
 
+  useEffect(() => () => {
+    if (scrollAnimationRef.current?.timer) clearTimeout(scrollAnimationRef.current.timer);
+  }, []);
+
   /* ---- dictionary: word selection, lookup panel, vocabulary notebook ---- */
 
-  function enterWordModeAtVisible(): WordCursor {
-    // start the cursor on the first real word of the visible page
-    return firstLookupableFrom(lines, lineOff) ?? clampCursor({ line: lineOff, word: 0 }, lines);
-  }
-
   function wordInput(input: string, key: Key): void {
-    // panel open: [ ] walk senses; PgUp/PgDn (or J/K) scroll the panel body —
-    // ↑↓ still move the word cursor to select the next word without closing
-    if (panel && panel.kind === 'entry' && (input === '[' || input === ']')) {
+    // With the panel open, modified arrows resize the text column while plain
+    // arrows keep browsing the selected word.
+    if (panel && key.ctrl && (key.leftArrow || key.rightArrow)) {
+      setWidthFrac((f) => f + (key.rightArrow ? 0.08 : -0.08));
+      return;
+    }
+    if (panel && panel.kind === 'entry' && (input === ',' || input === '.')) {
       const count = Array.isArray(panel.result.entry!.senses) ? panel.result.entry!.senses.length : 0;
       if (!count) return;
-      setPanel({ ...panel, senseIdx: Math.max(0, Math.min(count - 1, panel.senseIdx + (input === ']' ? 1 : -1))) });
-      setPanelScroll(0);
+      // sense walk rewrites the entry in place — keep the user's scroll slot
+      // (clamped by LookupPanel); snapping to the top yanks them off the
+      // translation they were reading
+      setPanel({ ...panel, senseIdx: Math.max(0, Math.min(count - 1, panel.senseIdx + (input === '.' ? 1 : -1))) });
       return;
     }
     if (panel) {
-      if (key.pageUp || input === 'K') { setPanelScroll((s) => Math.max(0, s - panelHeight())); return; }
-      if (key.pageDown || input === 'J') { setPanelScroll((s) => Math.min(panelMaxScroll(), s + panelHeight())); return; }
+      if (input === '[') { setPanelScroll((s) => Math.max(0, s - panelHeight())); return; }
+      if (input === ']') { setPanelScroll((s) => Math.min(panelMaxScroll(), s + panelHeight())); return; }
+      if (key.pageUp || input === 'k' || input === 'K') { setPanelScroll((s) => Math.max(0, s - (key.pageUp ? panelHeight() : 1))); return; }
+      if (key.pageDown || input === 'j' || input === 'J') { setPanelScroll((s) => Math.min(panelMaxScroll(), s + (key.pageDown ? panelHeight() : 1))); return; }
     }
     if (key.escape) {
-      if (panel) { setPanel(null); setAnalysis(null); setAnalysisNote(undefined); return; }
+      if (panel) { lookupSeq.current++; setPanel(null); setAnalysis(null); setAnalysisNote(undefined); return; }
+      if (wordBuf) { setWordBuf(''); setNotice(''); return; } // first esc clears the typeahead
       setMode('read');
       setNotice('');
       return;
     }
-    if (input === 'q') { persistNow(); onExit(); return; }
+    if (panel && input === 'q') { persistNow(); onExit(); return; }
 
-    // word movement — direction-aware, skips decoration lines, never sticks
     const move = (dLine: number, dWord: number): void => {
-      setWordCursor((c0) => moveWordCursor(lines, c0, dLine, dWord));
-      setNotice(''); // movement dismisses stale notices
+      const next = moveWordCursor(lines, wordCursor, dLine, dWord);
+      setWordBuf('');
+      setWordCursor(next);
+      setNotice('');
+      if (panel) void translateAt(next);
     };
-    if (key.upArrow || input === 'k') { move(-1, 0); return; }
-    if (key.downArrow || input === 'j') { move(1, 0); return; }
-    if (key.leftArrow || input === 'h') { move(0, -1); return; }
-    if (key.rightArrow || input === 'l') { move(0, 1); return; }
-    if (key.return) { void openLookup(false); return; }
-    if (input === 'e') { void openLookup(true); return; }
-    if (input === 's') { void saveSelection(); return; }
-    if (input === 'p') { void openPhrase(); return; }
+    if (key.upArrow) { move(-1, 0); return; }
+    if (key.downArrow) { move(1, 0); return; }
+    if (key.leftArrow || (panel && input === 'h')) { move(0, -1); return; }
+    if (key.rightArrow || (panel && input === 'l')) { move(0, 1); return; }
+
+    if (key.return) { void translateAt(wordCursor); return; }
+    if (input === (panel ? 's' : 'S')) { setWordBuf(''); void saveSelection(); return; }
+    if (input === (panel ? 'e' : 'E')) { void translateAt(wordCursor, 'explain'); return; }
+    if (input === (panel ? 'p' : 'P')) { void translateAt(wordCursor, 'phrase'); return; }
+    if (input === 'F') {
+      setWordBuf('');
+      setFarsiOn(!farsiOn);
+      savePrefs({ farsi: !farsiOn });
+      setNotice(`Persian translations ${farsiOn ? 'off' : 'on'}.`);
+      return;
+    }
+    if (!panel) {
+      if (input === '[') { setWidthFrac((f) => f - 0.08); return; }
+      if (input === ']') { setWidthFrac((f) => f + 0.08); return; }
+      if (key.backspace || key.delete) { setWordBuf((b) => b.slice(0, -1)); return; }
+      const chunk = printableChunk(input);
+      if (chunk && !key.ctrl && !key.meta) { setWordBuf((b) => (b + chunk).slice(0, 24)); return; }
+    }
   }
 
-  function currentSelection(): { word: string; sentence: string } | null {
-    const hit = wordAt(lines, wordCursor);
+  function selectionAt(cursor: WordCursor): { word: string; sentence: string } | null {
+    const hit = wordAt(lines, cursor);
     if (!hit) return null;
     const token = cleanWordToken(hit.word.text);
     if (!token) return null;
-    const para = paragraphOf(lines, wordCursor.line);
+    const para = paragraphOf(lines, cursor.line);
     const occurrence = nthOccurrenceBefore(para.text, para.wordsBefore + hit.word.wordIdx, token);
     const sentence = sentenceForOccurrence(para.text, occurrence, token) ?? para.text.slice(0, 300);
-    return { word: hit.word.text, sentence };
+    return { word: hit.word.text, sentence: sentence.replace(/(^| )## /g, '$1') };
   }
 
-  async function openLookup(withExplain: boolean): Promise<void> {
-    const sel = currentSelection();
-    if (!sel) { setNotice('no word under the cursor'); return; }
+  async function translateAt(cursor: WordCursor, action: 'define' | 'explain' | 'phrase' = 'define'): Promise<void> {
+    setWordBuf('');
+    const sel = action !== 'define' && panel?.kind === 'entry' ? panel : selectionAt(cursor);
+    if (!sel) { setNotice('Select a word first.'); return; }
+    const neighbors = neighborsOf(lines, cursor);
+    const word = action === 'phrase'
+      ? (panel?.kind === 'entry' ? panel.result.phraseCandidates : detectPhrases(sel.word, neighbors))[0]
+      : sel.word;
+    if (!word) { setNotice('No phrase found here.'); return; }
     const seq = ++lookupSeq.current;
-    setPanel({ kind: 'loading', word: sel.word });
+    setNotice('');
+    setPanel({ kind: 'loading', word });
     setPanelScroll(0);
     setAnalysis(null);
     setAnalysisNote(undefined);
     try {
       const cfg = await loadConfig();
-      const res = await lookup(sel.word, cfg.dict, neighborsOf(lines, wordCursor));
+      const res = await lookup(word, cfg.dict, action === 'phrase' ? undefined : neighbors);
       if (seq !== lookupSeq.current) return; // a newer selection superseded this one
       if (res.entry && res.entry.senses.length) {
         const lemma = res.entry.lemma;
-        setPanel({ kind: 'entry', word: sel.word, lemma, result: res, senseIdx: 0, sentence: sel.sentence });
-        if (withExplain) void runExplain(sel.word, res.entry, sel.sentence, cfg);
+        setPanel({ kind: 'entry', word, lemma, result: res, senseIdx: 0, sentence: sel.sentence });
+        if (action === 'explain') void runExplain(word, res.entry, sel.sentence, cfg);
       } else {
-        setPanel({ kind: 'notfound', word: sel.word, note: res.note });
+        setPanel({ kind: 'notfound', word, note: res.note });
       }
     } catch (e) {
       // a failed lookup is a message, never a broken reader
       if (seq === lookupSeq.current) {
-        setPanel({ kind: 'notfound', word: sel.word, note: `lookup failed: ${e instanceof Error ? e.message.slice(0, 120) : String(e)}` });
+        setPanel({ kind: 'notfound', word, note: `Lookup failed. ${e instanceof Error ? e.message.slice(0, 120) : String(e)}` });
       }
     }
   }
 
+  // The optional translation follows the visible entry, even if F was pressed
+  // while the dictionary was loading. Ignore a late response after selection changes.
+  const translateWord = farsiOn && panel && panel.kind !== 'loading' && !panel.farsi ? panel.word : null;
+  useEffect(() => {
+    if (!translateWord) return;
+    let cancelled = false;
+    void (async () => {
+      const cfg = await loadConfig();
+      if (cancelled) return;
+      const farsi = await fetchFarsi(cleanWordToken(translateWord).toLowerCase(), cfg.dict);
+      if (!cancelled && farsi) setPanel(p => p?.word === translateWord ? { ...p, farsi } : p);
+    })();
+    return () => { cancelled = true; };
+  }, [translateWord]);
+
   async function runExplain(word: string, entry: import('../dict/types.js').DictEntry | null, sentence: string, cfg: Awaited<ReturnType<typeof loadConfig>>): Promise<void> {
     const seq = lookupSeq.current;
-    setAnalysisNote('asking…');
+    setAnalysisNote('Getting an explanation…');
     try {
       const out = await explainInContext(word, entry, sentence, cfg);
       if (seq !== lookupSeq.current) return;
@@ -409,29 +594,14 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     }
   }
 
-  async function openPhrase(): Promise<void> {
-    if (panel?.kind !== 'entry' || !panel.result.phraseCandidates.length) { setNotice('no phrase candidate for this word'); return; }
-    const phrase = panel.result.phraseCandidates[0]!;
-    const seq = ++lookupSeq.current;
-    setPanel({ kind: 'loading', word: phrase });
-    setPanelScroll(0);
-    const cfg = await loadConfig();
-    const res = await lookup(phrase, cfg.dict);
-    if (seq !== lookupSeq.current) return;
-    if (res.entry && res.entry.senses.length) {
-      setPanel({ kind: 'entry', word: phrase, lemma: res.entry.lemma, result: { ...res, phraseCandidates: [] }, senseIdx: 0, sentence: panel.sentence });
-    } else {
-      setPanel({ kind: 'notfound', word: phrase, note: res.note });
-    }
-  }
-
   async function saveSelection(): Promise<void> {
-    const sel = currentSelection();
-    if (!sel) return;
+    if (panel?.kind === 'loading') { setNotice('Wait for the definition to load.'); return; }
     const entryPanel = panel?.kind === 'entry' ? panel : null;
-    const entry = entryPanel?.result.entry ?? null;
+    const sel = entryPanel ?? selectionAt(wordCursor);
+    if (!sel) { setNotice('Select a word first.'); return; }
+    // Quick-save can use an existing definition without starting an online lookup.
+    const entry = panel ? entryPanel?.result.entry : (await lookup(sel.word, { ...(await loadConfig()).dict, online: false })).entry;
     const sense = entry?.senses[entryPanel?.senseIdx ?? 0];
-    const cfg = await loadConfig();
     const lemma = entry?.lemma ?? cleanWordToken(sel.word).toLowerCase();
     const { saved } = await saveVocabEntry({
       word: sel.word,
@@ -443,15 +613,15 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
       location: `sec ${secIdx + 1}/${sections.length}`,
     });
     setNotice(saved
-      ? `saved “${cleanWordToken(sel.word)}” to vocabulary`
-      : `“${cleanWordToken(sel.word)}” is already in your vocabulary (same meaning + context)`);
+      ? `Saved “${cleanWordToken(sel.word)}” to vocabulary.`
+      : `Already saved “${cleanWordToken(sel.word)}”.`);
   }
 
   async function openNotebook(): Promise<void> {
     const entries = await loadVocabulary();
     setNotebook({ entries, idx: 0, detail: null });
     setMode('notebook');
-    if (!entries.length) setNotice('vocabulary is empty — select words with w, then s to save them');
+    setNotice('');
   }
 
   function notebookInput(input: string, key: Key): void {
@@ -459,15 +629,20 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     if (!nb) { setMode('read'); return; }
     const max = Math.max(0, nb.entries.length - 1);
     if (key.escape || input === 'V' || input === 'q') { setMode('read'); setNotice(''); return; }
-    if (key.upArrow || input === 'k') setNotebook({ ...nb, idx: Math.max(0, nb.idx - 1), detail: null });
-    if (key.downArrow || input === 'j') setNotebook({ ...nb, idx: Math.min(max, nb.idx + 1), detail: null });
-    if (key.return && nb.entries[nb.idx]) setNotebook({ ...nb, detail: nb.detail ? null : nb.entries[nb.idx] });
+    const move = key.upArrow || input === 'k' || (key.tab && key.shift) ? -1
+      : key.downArrow || input === 'j' || key.tab ? 1 : key.pageUp ? -pickWin : key.pageDown ? pickWin : 0;
+    if (move && nb.detail) setDetailScroll(Math.max(0, Math.min(detailMax, detailStart + move)));
+    else if (move) setNotebook({ ...nb, idx: Math.max(0, Math.min(max, nb.idx + move)) });
+    if (key.return && nb.entries[nb.idx]) {
+      setDetailScroll(0);
+      setNotebook({ ...nb, detail: nb.detail ? null : nb.entries[nb.idx] });
+    }
     if (input === 'd' && nb.entries[nb.idx]) {
       void (async () => {
         await removeVocabEntry(nb.entries[nb.idx]!.id);
         const entries = await loadVocabulary();
         setNotebook({ entries, idx: Math.min(nb.idx, Math.max(0, entries.length - 1)), detail: null });
-        setNotice(`removed “${nb.entries[nb.idx]!.word}” from vocabulary`);
+        setNotice(`Removed “${nb.entries[nb.idx]!.word}” from vocabulary.`);
       })();
       return;
     }
@@ -486,7 +661,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
           const entries = await loadVocabulary();
           setNotebook({ entries, idx: nb!.idx, detail: null });
           setMode('notebook');
-          setNotice('note saved');
+          setNotice('Note saved.');
         })();
       } else setMode('notebook');
       return;
@@ -495,73 +670,172 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     if (chunk && !key.ctrl && !key.meta) setNoteBuf((b) => b + chunk);
   }
 
-  /** Render one laid-out line, highlighting the word under the cursor in word mode. */
-  function renderLine(line: string, absLine: number): React.ReactElement {
-    if (mode !== 'word' || absLine !== wordCursor.line) {
-      return <Text>{line.startsWith('## ') ? t.label(line.slice(3).trim()) : t.text(line)}</Text>;
+  function renderLine(line: string, absLine: number): string {
+    const heading = line.startsWith('## ');
+    const display = heading ? line.slice(3) : line;
+    const style = !heading ? t.text : absLine === 0 ? t.label : t.heading;
+    const word = mode === 'word' && absLine === wordCursor.line ? wordsOfLine(line)[wordCursor.word] : null;
+    if (word) {
+      const start = Math.max(0, word.start - (heading ? 3 : 0));
+      const end = start + word.text.length;
+      return style(display.slice(0, start)) + t.now(display.slice(start, end)) + style(display.slice(end));
     }
-    const words: LineWord[] = wordsOfLine(line);
-    const word = words[wordCursor.word];
-    if (!word) return <Text>{t.text(line)}</Text>;
-    return (
-      <Text>
-        {t.text(line.slice(0, word.start))}
-        {t.now(word.text)}
-        {t.text(line.slice(word.end))}
-      </Text>
-    );
+    if (query && mode !== 'word') {
+      const start = display.toLowerCase().indexOf(query.toLowerCase());
+      if (start >= 0) {
+        const active = matches[matchIdx]?.sectionIdx === secIdx && matches[matchIdx]?.lineOff === absLine;
+        const end = start + query.length;
+        return style(display.slice(0, start)) + (active ? t.now : t.highlight)(display.slice(start, end)) + style(display.slice(end));
+      }
+    }
+    return style(display);
   }
 
+  // Latest committed position. advance/back must never mutate other state
+  // INSIDE a setLineOff updater: updaters must be pure and React may replay
+  // them (interrupted renders, StrictMode) — each replay of the old
+  // `setSecIdx` inside the updater queued ANOTHER section jump, so a scroll
+  // landing on a chunk edge could skip whole chapters. Both parts of the
+  // position are now set at top level, and posRef mirrors optimistically so
+  // back-to-back calls (momentum bursts) read fresh values.
+  const posRef = useRef({ secIdx, lineOff });
+  posRef.current = { secIdx, lineOff };
+
   function advance(n: number): void {
-    setLineOff((off) => {
-      const next = off + n;
-      if (next >= lines.length) {
-        if (secIdx < sections.length - 1) { setSecIdx(secIdx + 1); return 0; }
-        return Math.max(0, lines.length - 1);
-      }
-      return next;
-    });
+    const { secIdx: s, lineOff: off } = posRef.current;
+    // the tail page is the flow anchor: once the chunk's last lines are all on
+    // screen, one more step moves to the next chapter. Scrolling into a
+    // half-empty tail page first (off + n past lines.length) produced presses
+    // that moved NOTHING visible before the hop — worse right after widening,
+    // when the chunk shrinks to a screen or two.
+    const maxOff = Math.max(0, lines.length - page);
+    const cur = Math.min(off, maxOff);
+    const next = cur + n;
+    // A large step (page-size) from mid-chunk overshoots the tail page — land
+    // on it instead of skipping its unseen lines; only a step taken while the
+    // end is ALREADY on screen flows to the next chapter.
+    const endVisible = cur + page >= lines.length;
+    if (next > maxOff && !endVisible) {
+      setLineOff(maxOff);
+      posRef.current = { secIdx: s, lineOff: maxOff };
+      return;
+    }
+    if (next > maxOff && s < sections.length - 1) {
+      setSecIdx(s + 1);
+      setLineOff(0);
+      posRef.current = { secIdx: s + 1, lineOff: 0 };
+      return;
+    }
+    if (next > maxOff) {
+      if (autoScroll) { setAutoScroll(false); setNotice('End of book.'); }
+      setLineOff(maxOff);
+      posRef.current = { secIdx: s, lineOff: maxOff };
+      return;
+    }
+    setLineOff(next);
+    posRef.current = { secIdx: s, lineOff: next };
   }
 
   /** Mirror of advance: scrolling up past a chunk's start flows into the previous chunk's tail. */
   function back(n: number): void {
-    setLineOff((off) => {
-      const prev = off - n;
-      if (prev >= 0) return prev;
-      if (secIdx > 0) {
-        const prevLines = layoutSection(sections[secIdx - 1]!, width).length;
-        setSecIdx(secIdx - 1);
-        return Math.max(0, prevLines + prev);
+    const { secIdx: s, lineOff: off } = posRef.current;
+    const prev = Math.min(off, Math.max(0, lines.length - page)) - n;
+    if (prev >= 0) {
+      setLineOff(prev);
+      posRef.current = { secIdx: s, lineOff: prev };
+      return;
+    }
+    if (s > 0) {
+      const prevLines = layoutSection(sections[s - 1]!, textW).length;
+      setSecIdx(s - 1);
+      // land on the previous chunk's TAIL PAGE — a full screen of its end —
+      // matching advance's tail-page anchor; |prev| lines from the absolute
+      // end showed a mostly-empty screen
+      setLineOff(Math.max(0, prevLines - page));
+      posRef.current = { secIdx: s - 1, lineOff: Math.max(0, prevLines - page) };
+      return;
+    }
+    setLineOff(0);
+    posRef.current = { secIdx: s, lineOff: 0 };
+  }
+
+  function smoothScrollBy(delta: number): void {
+    if (!delta) return;
+    const current = scrollAnimationRef.current;
+    const direction = delta > 0 ? 1 : -1;
+    if (current && current.direction === direction) {
+      // momentum cap: terminals coalesce a flick into bursts of wheel reports;
+      // without a ceiling the animation keeps stepping long after the gesture
+      // ended, carrying the view across chunk boundaries nobody asked for
+      current.remaining = Math.min(current.remaining + Math.abs(delta), page * 2);
+      return;
+    }
+    if (current?.timer) clearTimeout(current.timer);
+    const animation: ScrollAnimation = {
+      direction,
+      remaining: Math.abs(delta),
+      timer: null,
+    };
+    scrollAnimationRef.current = animation;
+    const step = (): void => {
+      if (scrollAnimationRef.current !== animation) return;
+      const before = posRef.current.secIdx;
+      (animation.direction > 0 ? advanceRef.current : backRef.current)(1);
+      animation.remaining -= 1;
+      // Park at the last full page. A new gesture at the edge can cross once.
+      const painted = paintedRef.current;
+      const edge = animation.direction > 0 ? Math.max(0, painted.lines.length - painted.page) : 0;
+      if (posRef.current.secIdx !== before || posRef.current.lineOff === edge || !animation.remaining) {
+        scrollAnimationRef.current = null;
+        return;
       }
-      return 0;
-    });
+      animation.timer = setTimeout(step, 16);
+    };
+    // the first step is deferred one frame, not run synchronously: a flick's
+    // coalesced wheel ticks arrive in one burst — running the first step
+    // immediately would cross a short chunk's edge at once, end the gesture,
+    // and let the remaining ticks start fresh gestures that skip chapter by
+    // chapter. Deferred, they coalesce into ONE animation that crosses once.
+    animation.timer = setTimeout(step, 16);
+  }
+
+  function stopSmoothScroll(): void {
+    const animation = scrollAnimationRef.current;
+    if (animation?.timer) clearTimeout(animation.timer);
+    scrollAnimationRef.current = null;
   }
 
   function bookmark(): void {
     if (!sec) return;
-    const bm: Bookmark = { sectionId: sec.stableId, sectionIdx: secIdx, lineOff, label: sec.title ?? `section ${secIdx + 1}`, createdAt: Date.now() };
+    if (marked) { setNotice('Already bookmarked.'); return; }
+    const excerpt = lines.slice(firstLine, firstLine + page).find(line => line.trim())?.replace(/^## /, '');
+    const label = excerpt || sec.title || pageLabel || `Section ${secIdx + 1}`;
+    const bm: Bookmark = { sectionId: sec.stableId, sectionIdx: secIdx, lineOff, textWidth: textW, label: trunc(label, 90), createdAt: Date.now() };
     const next = [bm, ...bookmarks].slice(0, 50);
     setBookmarks(next);
-    saveProgress({ bookId: doc.bookId, format: doc.format, fingerprint, location: { sectionId: sec.stableId, sectionIdx: secIdx, lineOff }, bookmarks: next, prefs: { columnFrac: widthFrac }, updatedAt: Date.now() });
-    setNotice(`bookmark: ${bm.label}`);
+    persistNow(next);
+    setNotice("Bookmark saved. ' opens marks.");
   }
 
-  function persistNow(): void {
+  function persistNow(marks = bookmarks): void {
     if (!sec) return;
-    saveProgress({ bookId: doc.bookId, format: doc.format, fingerprint, location: { sectionId: sec.stableId, sectionIdx: secIdx, lineOff }, bookmarks, prefs: { columnFrac: widthFrac }, updatedAt: Date.now() });
+    saveProgress({ bookId: doc.bookId, format: doc.format, fingerprint,
+      location: { sectionId: sec.stableId, sectionIdx: secIdx, lineOff, textWidth: sourceWidth },
+      bookmarks: marks, prefs: { columnFrac: widthFrac }, sections: sectionProgress, updatedAt: Date.now() });
   }
 
   function searchInput(input: string, key: Key): void {
     if (key.escape) { setMode('read'); return; }
     if (key.backspace || key.delete) { setSearchBuf((b) => b.slice(0, -1)); return; }
     if (key.return) {
-      const found = findMatches(doc, searchBuf, width);
+      if (!searchBuf.trim()) { setMode('read'); return; } // empty query = just close the prompt
+      const found = findMatches(doc, searchBuf, textW);
+      setQuery(found.length ? searchBuf.trim() : '');
       setMatches(found);
       setMatchIdx(0);
       setMode('read');
-      if (found.length === 0) { setNotice(`no matches for “${searchBuf.trim()}”`); return; }
+      if (found.length === 0) { setNotice(searchBuf.trim().length < 2 ? 'Enter at least two characters.' : `No matches for “${searchBuf.trim()}”`); return; }
       goTo(found[0]);
-      setNotice(`1/${found.length} matches · n next · N prev`);
       return;
     }
     if (key.upArrow || key.downArrow || key.leftArrow || key.rightArrow) return;
@@ -573,64 +847,79 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     if (fontList !== undefined) return;
     const list = await listSystemFonts();
     setFontList(list);
-    if (list === null) setNotice('fc-list unavailable — install fontconfig to browse system fonts');
   }
 
   function pickList(): { items: string[]; badges?: string[] } {
     if (mode === 'theme') {
-      const names = ['auto', ...Object.keys(THEMES)];
-      return { items: names, badges: names.map((n) => (n === 'auto' ? 'follows your terminal (light ↔ dark)' : THEMES[n]!.description)) };
+      // light-terminal themes first (the default scheme), then dark-terminal
+      // ones — two explicit groups, the user's pick is always manual
+      const names = themeNamesGrouped().ordered;
+      return { items: names, badges: names.map((n) => THEMES[n]!.description) };
     }
     if (mode === 'font') {
       const list = fontList ?? [];
       return { items: list.map((f) => f.name), badges: list.map((f) => f.tier) };
     }
-    if (mode === 'toc') return { items: doc.toc.map((e) => e.title) };
-    return { items: bookmarks.map((b) => b.label ?? `bookmark @ sec ${b.sectionIdx + 1}`) };
+    if (mode === 'toc') return { items: sidebarEntries.map(e => e.title), badges: sidebarWithPct.map(e => e.pct === null ? '' : `${e.pct}%`) };
+    return { items: bookmarks.map(b => b.label ?? 'Bookmark'), badges: bookmarks.map(b => `§ ${b.sectionIdx + 1}`) };
   }
 
   function pickerInput(input: string, key: Key): void {
-    const { items } = pickList();
+    const { items } = picker!;
     const max = Math.max(0, items.length - 1);
-    const win = PICK_WINDOW();
-    if (key.escape || input === 'q') { setMode('read'); return; }
-    if (key.upArrow || input === 'k') { setPickIdx((i) => Math.max(0, i - 1)); return; }
-    if (key.downArrow || input === 'j') { setPickIdx((i) => Math.min(max, i + 1)); return; }
-    if (key.pageUp) { setPickIdx((i) => Math.max(0, i - win)); return; }
-    if (key.pageDown) { setPickIdx((i) => Math.min(max, i + win)); return; }
+    if (key.escape || input === 'q') {
+      // closing without ⏎ cancels the live preview: restore the entry theme
+      if (mode === 'theme' && themeBase) previewTheme(themeBase);
+      setThemeBase(null);
+      setMode('read');
+      return;
+    }
+    const move = (delta: number): void => {
+      const next = Math.max(0, Math.min(max, pickIdx + delta));
+      if (next === pickIdx) return;
+      setPickIdx(next);
+      if (mode === 'theme') previewTheme(items[next]!); // apply under the cursor, live
+    };
+    if (key.upArrow || input === 'k' || (key.tab && key.shift)) { move(-1); return; }
+    if (key.downArrow || input === 'j' || key.tab) { move(1); return; }
+    if (key.home) { move(-pickIdx); return; }
+    if (key.end) { move(max - pickIdx); return; }
+    if (key.pageUp) { move(-pickWin); return; }
+    if (key.pageDown) { move(pickWin); return; }
     if (key.return && items.length > 0) {
       const idx = Math.min(pickIdx, max);
-      if (mode === 'theme') pickTheme(items[idx]!);
+      if (mode === 'theme') { pickTheme(items[idx]!); setThemeBase(null); }
       else if (mode === 'font') pickFont(items[idx]!);
       else if (mode === 'toc') {
-        const entry = doc.toc[idx];
-        if (entry) { setSecIdx(entry.sectionIdx); setLineOff(0); setNotice(`→ ${trunc(entry.title, 48)}`); }
+        const entry = sidebarEntries[idx];
+        if (entry) jumpToSection(entry.sectionIdx);
       } else {
         const bm = bookmarks[idx];
         if (bm) {
           const sidx = sections.findIndex((s) => s.stableId === bm.sectionId);
-          if (sidx >= 0) { setSecIdx(sidx); setLineOff(Math.max(0, bm.lineOff)); setNotice(`→ ${trunc(bm.label ?? 'bookmark', 48)}`); }
-          else setNotice('bookmark target no longer exists — document changed?');
+          if (sidx >= 0) { setSecIdx(sidx); setLineOff(savedLine(sections[sidx], bm, textW)); setNotice(`→ ${trunc(bm.label ?? 'bookmark', 48)}`); }
+          else setNotice('This bookmark points to a missing section.');
         }
         setMode('read');
       }
-      if (mode === 'toc') setMode('read');
     }
   }
 
+  /**
+   * Live theme preview: apply the theme under the picker cursor WITHOUT saving
+   * prefs — ⏎ commits via pickTheme, esc reverts to the entry theme.
+   */
+  function previewTheme(name: string): void {
+    if (name === getThemeName()) return;
+    setActiveTheme(name);
+    setThemeTick((x) => x + 1);
+  }
+
   function pickTheme(name: string): void {
-    if (name === 'auto') {
-      savePrefs({ theme: 'auto' });
-      setActiveTheme(defaultThemeForTerminal());
-      setThemeTick((x) => x + 1);
-      setNotice('theme: auto — follows your terminal background (light ↔ dark)');
-      setMode('read');
-      return;
-    }
     if (!setActiveTheme(name)) return;
     savePrefs({ theme: name });
     setThemeTick((x) => x + 1);
-    setNotice(`theme: ${name} — saved for every book`);
+    setNotice(`Saved ${name} for the library and all books.`);
     setMode('read');
   }
 
@@ -638,8 +927,8 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     savePrefs({ font: family });
     const applied = await applyTerminalFont(family, { size: fontPt });
     setNotice(applied
-      ? `font: ${family}${fontPt ? ` at ${fontPt}pt` : ''} — switched via terminal escape`
-      : `font: ${family} saved — this terminal can't switch fonts from inside an app; set it in your terminal's preferences (see the F picker note)`);
+      ? `Applied ${family}${fontPt ? ` at ${fontPt} pt` : ''}.`
+      : `Saved ${family}. Set it in terminal settings.`);
     // stay in the picker so the user can audition several faces in a row
   }
 
@@ -654,21 +943,21 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     savePrefs({ fontPt: next });
     const prefs = await loadPrefs();
     if (!prefs.font) {
-      setNotice(`size ${next}pt noted — pick a font first (F); or just zoom your terminal (usually Ctrl+= / Ctrl+-)`);
+      setNotice(`Saved ${next} pt. Press F to choose a font.`);
       return;
     }
     const applied = await applyTerminalFont(prefs.font, { size: next });
     setNotice(applied
-      ? `font size: ${next}pt (${prefs.font})`
-      : `size ${next}pt saved — this terminal can't switch fonts; zoom with Ctrl+= / Ctrl+- or your emulator's settings`);
+      ? `${prefs.font} at ${next} pt`
+      : `Saved ${next} pt. Use terminal zoom to resize text.`);
   }
 
   function jumpMatch(dir: 1 | -1): void {
-    if (matches.length === 0) { setNotice('no active search — press / to find'); return; }
+    if (matches.length === 0) { setNotice('Press / to search the book.'); return; }
     const next = (matchIdx + dir + matches.length) % matches.length;
     setMatchIdx(next);
     goTo(matches[next]);
-    setNotice(`${next + 1}/${matches.length} · ${trunc(matches[next].excerpt, 50)}`);
+    setNotice('');
   }
 
   function goTo(m: BookMatch): void {
@@ -676,15 +965,29 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     setLineOff(m.lineOff);
   }
 
+  /** A chapter jump also closes any lookup attached to the previous page. */
+  function jumpToSection(idx: number): void {
+    if (idx < 0 || idx >= sections.length) return;
+    lookupSeq.current++;
+    setNotice('');
+    setSecIdx(idx);
+    setLineOff(0);
+    setPanel(null);
+    setAnalysis(null);
+    setAnalysisNote(undefined);
+    setWordBuf('');
+    setMode('read');
+  }
+
   async function startOcr(): Promise<void> {
     if (!doc.needsOcr || ocrState === 'running') return;
     setOcrState('running');
-    setNotice('running OCR (opt-in) — bounded by page cap; this can take a while…');
+    setNotice('');
     try {
       const { ocrToolAvailable, ocrPdf } = await import('../reader/formats/pdf-ocr.js');
       if (!(await ocrToolAvailable())) {
         setOcrState('unavailable');
-        setNotice('OCR unavailable — install ocrmypdf (with tesseract language packs) to enable it');
+        setNotice('OCR unavailable. Install ocrmypdf and Tesseract.');
         return;
       }
       const cfg = await loadConfig();
@@ -704,259 +1007,455 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
         blocks: s.blocks,
         page: s.page,
       }));
-      setOcrDoc({ ...doc, sections: ocrSections, needsOcr: false, warnings: [...doc.warnings, ...warnings, 'ocr-applied — extraction quality may vary'] });
+      setOcrDoc({ ...doc, sections: ocrSections, needsOcr: false, warnings: [...doc.warnings, ...warnings, 'OCR text may contain errors.'] });
       setOcrState('done');
-      setSecIdx(0); setLineOff(0); setMatches([]);
-      setNotice(`ocr done — ${v.words} words · section anchors rebuilt`);
+      setSecIdx(0); setLineOff(0); setQuery(''); setMatches([]);
+      setNotice(`OCR found ${v.words} words.`);
     } catch (e) {
       setOcrState('failed');
       setNotice(`OCR failed: ${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
     }
   }
 
-  const title = trunc(doc.meta.title ?? 'untitled', Math.min(60, width));
-  const pct = globalPct();
-  const rule = '·'.repeat(Math.max(12, Math.min(width, cols() - 4)));
-  void themeTick; // theme changes re-render through this state
+  const title = oneLine(doc.meta.title ?? '') || 'Untitled';
+  const chapter = oneLine(sec?.title ?? doc.toc[currentChapter]?.title ?? '');
+  const pageLabel = sec?.page ? (sec.pageEnd && sec.pageEnd !== sec.page ? `pp. ${sec.page}–${sec.pageEnd}` : `p. ${sec.page}`) : '';
+  const markLines = useMemo(() => sec ? bookmarks.filter(mark => mark.sectionId === sec.stableId)
+    .map(mark => savedLine(sec, mark, textW)) : [], [sec, bookmarks, textW]);
+  const marked = markLines.includes(lineOff);
+  const pct = readingPercent(sections.length, secIdx, lineOff, lines.length);
+  const sidebarRows = frameH - 2;
+  const dialog = windowSize(frameW, frameH, mode === 'theme' ? 58 : mode === 'help' ? 72 : 66);
+  const pickWin = Math.max(1, dialog.capacity - Number(mode === 'font'));
+  const detailRows = mode === 'notebook' && notebook?.detail ? vocabularyDetail(notebook.detail, dialog.inner) : [];
+  const detailMax = Math.max(0, detailRows.length - pickWin);
+  const detailStart = Math.min(detailScroll, detailMax);
 
-  // centered column: horizontal padding + vertical top pad
-  const noticeRow = notice ? 1 : 0;
-  const spinnerRow = ocrState === 'running' ? 1 : 0;
-  const HINTS = ' · < > chunk · / find · w word · V vocab · t toc · T theme · F font · +− size · R rsvp · S scroll · m bm · ? help · q exit';
-  const statusRaw = ` ${title} sec ${secIdx + 1}/${sections.length} · ${pct}%` + HINTS;
-  const statusRows = Math.min(4, 1 + Math.floor(statusRaw.length / Math.max(40, width - 2)));
-  // Overlay windows take the exact remainder of the frame once reader chrome is
-  // paid, so an open overlay can never push the frame past the terminal height.
-  const pickWin = Math.max(PICK_MIN, rows() - 10 - noticeRow - spinnerRow - statusRows);
-  const helpWin = Math.max(PICK_MIN, rows() - 12 - noticeRow - spinnerRow - statusRows);
-  const overlayRows = mode === 'notebook' ? pickWin + 4
-    : mode === 'note-input' ? 4
-    : mode === 'help' ? helpWin + 3
-    : (mode === 'toc' || mode === 'marks' || mode === 'theme' || mode === 'font') ? pickWin + 4
-    : 0;
-  const page = Math.max(1, rows() - 3 - noticeRow - spinnerRow - statusRows - overlayRows); // +1 spare row: the frame must never outgrow the viewport
-  const chromeH = 2 + noticeRow + spinnerRow + statusRows + overlayRows;
-  const leftPad = panelOpen
-    ? Math.max(1, Math.floor((textArea - width) / 2))
-    : Math.max(0, Math.floor((cols() - width) / 2));
-  // vertical centering only for plain reading: while word-select/panel UI is
-  // active the text must stay put on screen (no padding shift under the eyes)
-  const topPad = panelOpen || mode === 'word' ? 0 : Math.max(0, Math.floor((rows() - (page + chromeH)) / 2));
+  // E can open a narrower page. Measure the explanation in the new panel,
+  // including any setup message when explanations are disabled.
+  useLayoutEffect(() => {
+    if (!analysis && !analysisNote) return;
+    const { lines, explainStart } = panelContent();
+    const height = panelHeight();
+    setPanelScroll(scroll => revealExplainScroll(scroll, height, lines.length, explainStart));
+  }, [analysis, analysisNote]);
+
+  // Search results are line offsets, which only apply at the width used for the search.
+  const searchWidth = useRef(textW);
+  useEffect(() => {
+    if (mode !== 'read') return;
+    if (query && searchWidth.current !== textW) {
+      const found = findMatches(doc, query, textW);
+      setMatches(found);
+      // The first painted line still belongs to the old width at this point.
+      setMatchIdx(index => Math.max(0, Math.min(index, found.length - 1)));
+      if (!found.length) { setQuery(''); setNotice('No matches at this column width.'); }
+    }
+    searchWidth.current = textW;
+  }, [mode, textW, query, doc]);
+  const shortcuts = mode === 'help' ? helpLines(dialog.width) : [];
+  const helpPage = dialog.capacity;
+  const helpMax = Math.max(0, shortcuts.length - helpPage);
+  const helpStart = Math.min(helpScroll, helpMax);
+
+  // live per-chapter progress: how deep into the current chunk the view has
+  // reached — feeds the sidebar percentages and is persisted for next time
+  const seen = Math.min(lines.length, rsvp ? lineOff + 1 : firstLine + page);
+  useEffect(() => {
+    if (!sec || lines.length === 0) return;
+    setSectionProgress((m) => {
+      const prev = m[sec.stableId];
+      if (prev && prev.maxLine >= seen && prev.lines === lines.length) return m;
+      const previous = prev?.lines ? Math.round(Math.min(1, prev.maxLine / prev.lines) * lines.length) : 0;
+      return { ...m, [sec.stableId]: { maxLine: Math.max(previous, seen), lines: lines.length } };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sec, lines, seen]);
+
+  // Keep the current chapter visible when the viewport changes.
+  useEffect(() => {
+    const idx = currentEntry;
+    if (idx < 0) return;
+    setSidebarScroll((s) => {
+      if (idx < s) return idx;
+      if (idx >= s + sidebarRows) return Math.max(0, idx - sidebarRows + 1);
+      return Math.min(s, Math.max(0, sidebarEntries.length - sidebarRows));
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentEntry, sidebarEntries.length, sidebarRows, sbW]);
+
+  // A PDF chapter may span many chunks. Its furthest point includes the
+  // chunks before the one being read, plus the visible fraction of that chunk.
+  const sidebarWithPct: SidebarEntry[] = sidebarEntries.map((e) => {
+    const end = Math.min(e.endSectionIdx ?? e.sectionIdx, sections.length - 1);
+    for (let i = end; i >= e.sectionIdx; i--) {
+      const p = sectionProgress[sections[i].stableId];
+      if (p?.lines) return { ...e, pct: readingPercent(end - e.sectionIdx + 1, i - e.sectionIdx, p.maxLine, p.lines) };
+    }
+    return e;
+  });
+  const picker = mode === 'toc' || mode === 'marks' || mode === 'theme' || mode === 'font' ? pickList() : null;
+
+  // The handler reads the last committed layout so clicks use the visible page.
+  const geometry = { ...layout, sec, lineOff, firstLine, lines, mode, entries: sidebarWithPct, scroll: sidebarScroll, panelOpen: !!panel };
+  const paintedRef = useRef(geometry);
+  useLayoutEffect(() => {
+    const before = paintedRef.current;
+    paintedRef.current = geometry;
+    // A resume or a jump supplies its own position. For a resize, use the text
+    // that was on screen before the new column was laid out.
+    if (rsvp || before.textW === textW || before.sec !== sec || before.lineOff !== lineOff) return;
+    if (mode === 'word' || (mode === 'help' && helpReturnModeRef.current === 'word')) {
+      const next = reflowWord(before.lines, lines, wordCursor);
+      setWordCursor(next);
+      const offset = reflowAnchor(wordCursor.line, before.firstLine, page, next.line);
+      setLineOff(Math.min(offset, Math.max(0, lines.length - page)));
+    } else {
+      setLineOff(reflowLine(before.lines, lines, lineOff));
+    }
+  });
+  const mouseHandlerRef = useRef<(e: MouseEvent) => void>(() => {});
+  mouseHandlerRef.current = (e) => {
+    const g = paintedRef.current;
+    const overSidebar = g.sbW > 0 && e.x >= g.margin && e.x < g.margin + g.sbW;
+    if (g.mode !== 'read' && g.mode !== 'word') return;
+    if (e.kind === 'wheel-up' || e.kind === 'wheel-down') {
+      if (overSidebar) {
+        const max = Math.max(0, g.entries.length - (g.frameH - 2));
+        setSidebarScroll((s) => Math.max(0, Math.min(max, s + (e.kind === 'wheel-down' ? 2 : -2))));
+        return;
+      }
+      if (g.panelOpen) {
+        stopSmoothScroll();
+        setPanelScroll((s) => Math.max(0, Math.min(panelMaxScroll(), s + (e.kind === 'wheel-down' ? 3 : -3))));
+        return;
+      }
+      smoothScrollBy(e.kind === 'wheel-down' ? 2 : -2);
+      return;
+    }
+    if (e.kind !== 'down') return;
+    stopSmoothScroll();
+    if (g.popupLookup) return;
+    if (overSidebar) {
+      // sidebar column: rows start below the frame's top edge
+      const row = e.y - g.header - 1;
+      const entry = g.entries[row + g.scroll];
+      if (row >= 0 && row < g.frameH - 2 && entry) jumpToSection(entry.sectionIdx);
+      return;
+    }
+    const col = e.x - g.frameLeft - g.gutter;
+    const contentRow = e.y - g.contentTop;
+    if (process.env.BATREADER_MOUSE_DEBUG || process.env.BOOKFIND_MOUSE_DEBUG) {
+      const dbgLine = g.lines[g.firstLine + contentRow];
+      setNotice(`DBG y${e.y} r${contentRow} lo${g.firstLine} c${col} ct${g.contentTop} | ${dbgLine !== undefined ? truncVisual(dbgLine.replace(/^## /, ''), 24) : 'off-screen'}`);
+    }
+    if (contentRow < 0 || contentRow >= g.page || col < 0 || col >= g.textW) return;
+    const absLine = g.firstLine + contentRow;
+    if (absLine >= g.lines.length) return;
+    const line = g.lines[absLine]!;
+    // Word offsets are UTF-16 indices. The mouse reports terminal cells.
+    const cell = col - headingIndent(line, g.textW) + (line.startsWith('## ') ? 3 : 0);
+    const colInLine = sliceAnsi(line, 0, Math.max(0, cell)).length;
+    const words = wordsOfLine(line);
+    if (words.length === 0) return;
+    // a click between words, off by a column, or anywhere else on a text line
+    // still means "this line" — snap to the nearest word instead of dying
+    const hit = words.find((w) => colInLine >= w.start && colInLine < w.end) ?? nearestWord(words, colInLine);
+    if (!hit || !cleanWordToken(hit.text)) return;
+    const cursor: WordCursor = { line: absLine, word: hit.wordIdx };
+    setPanel(null);
+    setAnalysis(null);
+    setAnalysisNote(undefined);
+    setWordCursor(cursor);
+    setWordBuf('');
+    setMode('word');
+    void translateAt(cursor);
+  };
+  useEffect(() => {
+    const router = getMouseRouter();
+    if (!router) return;
+    const off = router.subscribe((e) => mouseHandlerRef.current(e));
+    return () => { off(); router.setEnabled(false); };
+  }, []);
+  // capture follows the toggle — without it terminals send no mouse bytes and
+  // native text selection (Shift+drag) works as usual
+  useEffect(() => {
+    const router = getMouseRouter();
+    if (router) router.setEnabled(mouseOn);
+  }, [mouseOn]);
+
+  // live typeahead (word select, panel closed): whenever the buffer changes,
+  // land the word cursor on the first on-screen match — no match → the cursor
+  // holds; the prompt shows the match count
+  const wordHit = mode === 'word' && !panel && wordBuf ? findWordOnPage(lines, firstLine, page, wordBuf) : null;
+  useEffect(() => {
+    if (mode !== 'word' || panel || !wordBuf) return;
+    if (wordHit) setWordCursor(wordHit.match);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, panel, wordBuf, lineOff, page, lines]);
 
   useEffect(() => {
     if (mode !== 'word') return;
-    if (wordCursor.line < lineOff) setLineOff(Math.max(0, wordCursor.line));
-    else if (wordCursor.line >= lineOff + page) setLineOff(Math.max(0, wordCursor.line - page + 1));
+    if (wordCursor.line < firstLine) setLineOff(Math.max(0, wordCursor.line));
+    else if (wordCursor.line >= firstLine + page) setLineOff(Math.max(0, wordCursor.line - page + 1));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, wordCursor, lineOff, page]);
+  }, [mode, wordCursor, firstLine, page]);
 
-  useEffect(() => {
-    if (mode !== 'word') return;
-    // reflow (panel opened → narrower column, width/font change): keep the
-    // watched word at the same on-screen slot — the view must never jump back
-    // toward the start of the chunk
-    const re = cursorAtOrdinal(lines, prevOrdinal);
-    setWordCursor(re);
-    setLineOff(reflowAnchor(wordCursor.line, lineOff, page, re.line));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [width]);
+  if (!screenReader && (cols < 20 || rows < 6)) return <Text>{t.secondary(trunc('Enlarge terminal', cols))}</Text>;
 
-  const inner = (
-    <>
-      {topPad > 0 && Array.from({ length: topPad }, (_, i) => <Text key={`pad${i}`}> </Text>)}
-      {notice && <Text>{t.dimItalic(` ${(notice.length > width - 2 ? notice.slice(0, width - 3) + '…' : notice)}`)}</Text>}
-      {ocrState === 'running' && <Spinner label="running OCR (opt-in) — page-capped, this can take a while" />}
-      <Text>{t.label(title)}</Text>
-      <Text>{t.rule(rule)}</Text>
-      {sections.length === 0 && (
-        <Text>{t.warning(' no readable text in this document')}{doc.needsOcr ? t.dim(' — press O for opt-in OCR') : ''}</Text>
-      )}
-      {mode === 'rsvp' && rsvp ? (
-        <Box flexDirection="column" width={width} height={page} justifyContent="center" alignItems="center">
-          {(() => {
-            const tok = rsvp.tokens[rsvp.i]!;
-            return (
-              <Text>
-                <Text>{t.dim(tok.word.slice(0, tok.orp))}</Text>
-                <Text inverse>{tok.word[tok.orp] ?? ''}</Text>
-                <Text>{tok.word.slice(tok.orp + 1)}</Text>
-              </Text>
-            );
-          })()}
-          <Box marginTop={1}>
-            <Text>
-              {t.secondary(`${wpm} wpm`)}
-              {t.dim(` · ${rsvp.playing ? 'playing' : 'paused'} · ${rsvp.i + 1}/${rsvp.tokens.length} · sec ${rsvp.secIdx + 1}/${sections.length}`)}
-              {t.dim(' · space pause · ←→ step · ↑↓ speed · esc exit')}
-            </Text>
-          </Box>
-        </Box>
-      ) : (
-        visibleLines().map((l, i) => (
-          <Text key={i}>{renderLine(l, lineOff + i)}</Text>
-        ))
-      )}
-      <Text>{t.rule(rule)}</Text>
-      <Box width={width + 2}>
-        <Text>
-          {t.secondary(` ${title} `)}
-          {t.secondary(`sec ${secIdx + 1}/${sections.length} · ${pct}%`)}
-          {doc.format === 'pdf' && sec?.page ? t.accent(` · p.${sec.page}`) : ''}
-          {doc.needsOcr && ocrState !== 'done' ? t.warning(` · scanned${ocrState === 'running' ? ' · ocr running…' : ' · O: ocr'}`) : ''}
-          {autoScroll ? t.accent(` · scroll ${lps}/s`) : ''}
-          {t.dim(` · theme ${getThemeName()}`)}
-          {t.dim(HINTS)}
-        </Text>
-      </Box>
-      {mode === 'notebook' && notebook && <ErrorBarrier label="vocabulary"><NotebookOverlay /></ErrorBarrier>}
-      {mode === 'note-input' && (
-        <Box flexDirection="column">
-          <Text>{t.rule(rule)}</Text>
-          <Text>{fn.field('NOTE', t.highlight(noteBuf + '▌'))}</Text>
-          <Text>{t.dim(' ⏎ save · esc cancel')}</Text>
-        </Box>
-      )}
-      {(mode === 'toc' || mode === 'marks' || mode === 'theme' || mode === 'font') && <ErrorBarrier label="picker"><Picker mode={mode} tick={themeTick} /></ErrorBarrier>}
-      {mode === 'help' && <ErrorBarrier label="help"><HelpOverlay win={helpWin} /></ErrorBarrier>}
-    </>
-  );
-
-  // split layout: text left, dictionary right — closes back to the centered column
-  if (panelOpen && panel) {
-    return (
-      <Box flexDirection="row">
-        <Box flexDirection="column" width={width + 2} paddingLeft={leftPad}>{inner}</Box>
-        <Box flexDirection="column" width={panelW} paddingLeft={1}>
-          <ErrorBarrier label="lookup panel"><LookupPanel /></ErrorBarrier>
-        </Box>
-      </Box>
-    );
+  const sectionCount = sections.length ? `${secIdx + 1}/${sections.length}` : '';
+  const position = sectionCount && frameW >= 46 ? `Section ${sectionCount}` : sectionCount;
+  const topEdge = frameTop({ title: sbW && chapter ? chapter : title, right: quiet ? `${pct}%` : position, width: frameW });
+  const blank = pageRow('', frameW, gutter);
+  const bodyRows = readingRows();
+  const pad = Array<string>(padding).fill(blank);
+  const bg = [topEdge, ...pad, ...bodyRows, ...pad, frameBottom(frameW)];
+  const actions: Command[] = [];
+  if (mode === 'read') {
+    if (marked || bookmarks.length) actions.push(["'", marked ? 'Bookmarked' : `Marks (${bookmarks.length})`]);
+    if (!marked && sec) actions.push(['M', 'Bookmark']);
+    actions.push(['q', backToLibrary ? 'Library' : 'Close']);
+  }
+  const popup = readerWindow();
+  const controls = commands();
+  if (screenReader) {
+    if (popup) return popup;
+    const text = bodyRows.map(row => stripVTControlCharacters(row).slice(1, -1).trim());
+    const selected = mode === 'word' && wordAt(lines, wordCursor)?.word.text;
+    const status = [title, doc.meta.author, chapter, sectionCount ? `Section ${secIdx + 1} of ${sections.length}` : '', `${pct}% of book`];
+    return <Text>{[status.filter(Boolean).join(', '), ...text, selected ? `Selected, ${selected}` : '',
+      stripVTControlCharacters(contextLine()), stripVTControlCharacters(controls)].filter(Boolean).join('\n')}</Text>;
   }
   return (
-    <Box paddingLeft={leftPad} flexDirection="column">
-      {inner}
+    <Box flexDirection="column" width={cols} height={rows} backgroundColor={currentBg()}>
+      {header === 2 && <Text> </Text>}
+      {header > 0 && <Text>{center(runningHead(railWidth, doc.format, doc.meta.author ?? '', actions), cols)}</Text>}
+      <Box flexDirection="row" height={frameH} paddingLeft={margin}>
+        {sbW > 0 && <Box flexDirection="column" width={sbW}>
+          <ErrorBarrier label="contents">
+            <Sidebar title={title} entries={sidebarWithPct} currentSectionIdx={secIdx} width={sbW} rows={sidebarRows} scroll={sidebarScroll} />
+          </ErrorBarrier>
+        </Box>}
+        <Box flexDirection="column" marginLeft={frameLeft - margin - sbW} width={frameW}>
+          {popup ?? bg.map((row, i) => <Text key={i}>{row}</Text>)}
+        </Box>
+        {panel && !popupLookup && <Box flexDirection="column" marginLeft={cols - margin - panelW - frameLeft - frameW} width={panelW}>
+          <ErrorBarrier label="lookup panel"><LookupPanel /></ErrorBarrier>
+        </Box>}
+      </Box>
+      {footer >= 2 && <Text>{center(readingPlace(railWidth, contextLine(), pct), cols)}</Text>}
+      {footer > 0 && <Text>{center(controls, cols)}</Text>}
+      {footer === 3 && <Text> </Text>}
     </Box>
   );
 
+  function contextLine(): string {
+    const budget = placeBudget(railWidth, pct);
+    if (ocrState === 'running') return t.secondary(trunc('Running OCR…', budget));
+    if (mode === 'search') return t.label('Find  ') + t.text(tail(searchBuf, budget - 7) + '▌');
+    if (mode === 'word' && !panel && wordBuf) {
+      const count = wordHit ? `${wordHit.count} found` : 'No match';
+      const result = budget > 22 ? `   ${count}` : '';
+      return t.label('Word  ') + t.text(tail(wordBuf, budget - 7 - result.length) + '▌') + t.secondary(result);
+    }
+    if (notice) return t.dimItalic(trunc(oneLine(notice), budget));
+    if (mode === 'rsvp' && rsvp) return t.accent(trunc(`${wpm} wpm  ·  ${rsvp.playing ? 'Playing' : 'Paused'}  ·  ${rsvp.i + 1}/${rsvp.tokens.length}`, budget));
+    if (mode === 'word' && !panel) return t.secondary(trunc('Type the first letters of a word to select it.', budget));
+    if (autoScroll && mode === 'read') return t.accent(trunc(`Auto-scroll  ·  ${lps} lines/s`, budget));
+    if (query && mode === 'read') return t.highlight(trunc(`${matchIdx + 1}/${matches.length}  ·  “${query}”`, budget));
+    const end = Math.min(lines.length, firstLine + page);
+    const showChapter = chapter && !sbW && (!sec?.title || firstLine > 0);
+    const location = pageLabel || (end ? `Lines ${firstLine + 1}–${end} of ${lines.length}` : '');
+    const label = showChapter ? `▸ ${chapter}` : location;
+    const detail = showChapter && pageLabel ? `  ·  ${pageLabel}`
+      : end && lines.length > page ? `  ·  ${Math.round(100 * end / lines.length)}% of section` : '';
+    const room = detail && budget >= visualWidth(detail) + 14 ? budget - visualWidth(detail) : budget;
+    return (showChapter ? t.highlight : t.secondary)(trunc(label, room)) + (room < budget ? t.secondary(detail) : '');
+  }
+
+  function commands(): string {
+    const bar = (primary: Command, rest: Command[], end?: Command) => commandRow(railWidth, primary, rest, end);
+    if (mode === 'search') return bar(['Enter', 'Find'], [], ['Esc', 'Cancel']);
+    if (mode === 'rsvp') return bar(['Space', rsvp?.playing ? 'Pause' : 'Play'], [['←→', 'Step'], ['↑↓', 'Speed'], ['?', 'Help']], ['Esc', 'Back']);
+    if (mode === 'word') return panel
+      ? bar(['s', 'Save'], [['j/k', 'Scroll'], ['e', 'Explain'], ['←→', 'Word'], [',/.', 'Meaning'], ['p', 'Phrase'], ['?', 'Help']], ['Esc', 'Close'])
+      : bar(['Enter', 'Translate'], [['←→', 'Word'], ['↑↓', 'Line'], ['S', 'Save'], ['?', 'Help']], ['Esc', wordBuf ? 'Clear' : 'Back']);
+    if (mode === 'note-input') return bar(['Enter', 'Save note'], [], ['Esc', 'Cancel']);
+    if (mode === 'notebook') return bar(['Esc', 'Close'], notebook?.entries.length ? [['n', 'Note'], ['d', 'Delete']] : []);
+    if (mode === 'help') return bar(['Esc', 'Close help'], [['↑↓', 'Scroll'], ['PgUp/PgDn', 'Page']], ['?', 'Close']);
+    if (picker) return bar(['↑↓', mode === 'theme' ? 'Preview' : 'Move'], [['PgUp/PgDn', 'Page'], ['Home/End', 'First/last']]);
+    if (autoScroll) return bar(['Space', 'Pause'], [['↑↓', 'Speed'], ['S', 'Stop']]);
+    if (query) return bar(['n', 'Next'], [['N', 'Previous'], ['/', 'Find']], ['Esc', 'Clear']);
+    const keys: Command[] = [['z', 'Focus'], ['c', sbW ? 'Hide chapters' : 'Chapters'], ['/', 'Find'], ['w', 'Word'], ['T', 'Theme'], ['t', 'Contents'], ['S', 'Auto-scroll']];
+    if (!header) keys.unshift(['q', backToLibrary ? 'Library' : 'Close']);
+    return bar(doc.needsOcr && ocrState === 'idle' ? ['O', 'OCR'] : ['Space', 'Page'], keys);
+  }
+
+  function readingRows(): string[] {
+    if (rsvp) {
+      const tok = rsvp.tokens[rsvp.i]!;
+      const context = rsvp.playing ? '' : lines[tok.lineIdx]?.replace(/^## /, '') ?? '';
+      return speedRows(tok.word, tok.orp, context, textW, page).map(row => pageRow(row, frameW, gutter));
+    }
+    const body = lines.slice(firstLine, firstLine + page).map((line, i) => {
+      const index = firstLine + i;
+      if (!line) return blank;
+      return pageRow(renderLine(line, index), frameW, gutter + headingIndent(line, textW));
+    });
+    if (!body.length || (doc.needsOcr && !lines.some(line => line.trim()))) {
+      body.length = 0;
+      const label = sec?.page
+        ? (sec.pageEnd && sec.pageEnd !== sec.page ? `on pages ${sec.page}–${sec.pageEnd}` : `on page ${sec.page}`)
+        : sec ? 'in this section' : 'in this book';
+      const message = (str: string, style = t.text) => {
+        for (const line of wrapText(str, textW)) body.push(pageRow(center(style(line), textW), frameW, gutter));
+      };
+      message(`No readable text ${label}.`, t.label);
+      if (doc.needsOcr && ocrState !== 'running') {
+        const hint = ocrState === 'unavailable' ? 'Install ocrmypdf to read scans.' : 'Press O to run OCR on this PDF.';
+        message(hint);
+      } else if (secIdx + 1 < sections.length && !doc.needsOcr) {
+        message('Press > for the next section.');
+      }
+      body.unshift(...Array<string>(Math.max(0, Math.floor((page - body.length) / 2))).fill(blank));
+    }
+    while (body.length < page) body.push(blank);
+    return body.slice(0, page);
+  }
+
   /** Full keyboard reference — grouped, scrollable through every terminal height. */
-  function helpLines(): string[] {
-    const groups: Array<[string, Array<[string, string]>]> = [
-      ['READING', [
-        ['j/k ↑↓', 'scroll one line (page follows chunk edges)'],
-        ['space/pgdn pgup/b', 'page down / page up'],
-        ['< >', 'previous / next chapter'],
-        ['g G', 'start / end of the book'],
+  function helpLines(colW: number): string[] {
+    return shortcutRows([
+      ['START HERE', [
+        ['↑↓ / wheel', 'Scroll the page'],
+        ['Click a word', 'Show its translation'],
+        ['? / Esc', 'Close help'],
       ]],
-      ['FIND & JUMP', [
-        ['/', 'search inside the book · n next · N previous match'],
-        ['t', 'table of contents (⏎ jumps)'],
-        ["'", 'bookmarks · m sets one here'],
+      ['READING VIEW', [
+        ['j / k', 'Scroll down or up one line'],
+        ['Space / PgDn', 'Page down or pause auto-scroll'],
+        ['PgUp / b', 'Page up'],
+        ['< / >', 'Previous or next section'],
+        ['g / G', 'First or last section'],
+        ['z', 'Hide or restore the reading controls'],
+        ['c', 'Show chapters beside the page or in a narrow window'],
+        ['t', 'Open the table of contents'],
+        ["' / M", 'View bookmarks or set one here'],
+        ['/', 'Find text in the book'],
+        ['n / N', 'Next or previous match. Esc clears the search.'],
+        ['[ / ] or ←→', 'Narrow or widen the reading column'],
+        ['T', 'Choose a theme'],
+        ['F', 'Choose a font'],
+        ['+ / -', 'Change font size in supported terminals'],
+        ['V', 'Open saved vocabulary'],
+        ['q / Esc', 'Save your place and close the book'],
       ]],
-      ['SPEED', [
-        ['R', 'RSVP speed-reading · ↑↓ wpm · space pause · ←→ step'],
-        ['S', 'paced auto-scroll · ↑↓ lines/s · space pause'],
+      ['SPEED READING', [
+        ['R', 'Read one word at a time. Space pauses, ←→ steps.'],
+        ['S', 'Start or stop auto-scroll'],
+        ['↑↓', 'Adjust speed in either mode'],
+        ['Esc', 'Return from single-word reading to the page'],
       ]],
-      ['LOOK', [
-        ['w', 'word select: ←→ words · ↑↓ lines · ⏎ lookup · e AI explain'],
-        ['[ ]', 'walk word senses (with panel open)'],
-        ['PgUp/PgDn J/K', 'scroll the dictionary panel'],
-        ['s p', 'save word to vocabulary · open phrase candidate'],
-        ['V', 'vocabulary notebook · ⏎ details · n note · d delete'],
+      ['WORD LOOKUP', [
+        ['w / f', 'Select a word. Type its first letters to jump.'],
+        ['↑↓ / ←→', 'Move by line or word'],
+        ['Enter', 'Look up the selected word'],
+        ['S / E / P', 'Save, explain or find a phrase with the panel closed'],
+        ['F', 'Turn Persian translations on or off'],
+        ['Esc', 'Clear typed letters or leave word selection'],
       ]],
-      ['APPEARANCE', [
-        ['T F', 'theme picker · font picker'],
-        ['+ −', 'font size (terminal-dependent; else zoom)'],
-        ['← → or [ ]', 'narrower / wider text column'],
+      ['TRANSLATION PANEL', [
+        ['↑↓ / ←→', 'Select by line or word in the book'],
+        ['Ctrl+←/→', 'Narrow or widen the reading column'],
+        ['j / k', 'Scroll the translation by one line'],
+        ['[ / ]', 'Page through the translation, like PgUp / PgDn'],
+        [', / .', 'Previous or next meaning'],
+        ['s / e / p', 'Save, explain or find a phrase'],
+        ['Esc', 'Close the translation panel'],
+      ]],
+      ['MOUSE', [
+        ['m', 'Turn mouse support on or off'],
+        ['Shift+drag', 'Select text in the terminal'],
+        ['Click', 'Jump to a chapter or translate a word'],
+        ['Wheel', 'Scroll the chapter list, open translation or book'],
       ]],
       ['OTHER', [
-        ['O', 'opt-in OCR for scanned PDFs (needs ocrmypdf)'],
-        ['q', 'exit — position, bookmarks, prefs saved'],
+        ['O', 'Run OCR on a scanned PDF with ocrmypdf'],
       ]],
-    ];
-    const out: string[] = [];
-    for (const [group, items] of groups) {
-      out.push(t.label(` ${group}`));
-      for (const [k, d] of items) {
-        const keyCol = k.padEnd(Math.max(10, Math.min(18, width - 44)));
-        out.push(`${t.highlight(`   ${keyCol}`)}${t.secondary(trunc(d, Math.max(20, width - keyCol.length - 6)))}`);
-      }
-      out.push('');
+    ], colW - 4);
+  }
+
+  function readerWindow(): React.ReactElement | null {
+    const { width, inner } = dialog;
+    const window = (name: string, lines: string[], keys: Command[], right?: string) => (
+      <LibraryWindow bg={bg} cols={frameW} width={width} title={name} right={right} lines={lines} footer={hints(inner, keys)} />
+    );
+    if (mode === 'help') {
+      const slice = shortcuts.slice(helpStart, helpStart + helpPage);
+      const count = `${helpStart + 1}–${helpStart + slice.length}/${shortcuts.length}`;
+      return window('READER SHORTCUTS', slice, [['Esc/?', 'Close'], ['↑↓', 'Scroll'], ['PgUp/PgDn', 'Page']], count);
     }
-    out.pop();
-    return out;
+    if (panel && (popupLookup || screenReader)) {
+      const content = panelContent().lines;
+      const start = Math.min(panelScroll, Math.max(0, content.length - panelHeight()));
+      const visible = content.slice(start, start + panelHeight());
+      const count = content.length > panelHeight() ? `${start + 1}–${start + visible.length}/${content.length}` : '';
+      return <LibraryWindow bg={bg} cols={frameW} width={panelW} title="DICTIONARY" right={count}
+        lines={visible} footer={hints(panelW - 4, [['Esc', 'Close'], ['j/k', 'Scroll'], ['s', 'Save']])} />;
+    }
+    if (mode === 'note-input') {
+      return window('NOTE', [t.label(trunc(notebook?.entries[notebook.idx]?.word ?? '', inner)), t.text(tail(noteBuf, inner - 1) + '▌')], [['Enter', 'Save'], ['Esc', 'Cancel']]);
+    }
+    if (mode === 'notebook' && notebook) {
+      const { entries, idx, detail } = notebook;
+      if (!entries.length) return window('VOCABULARY', wrapText('No saved words yet. Press w to select a word, then S to save it.', inner).slice(0, pickWin).map(t.secondary), [['Esc', 'Back']]);
+      if (detail) {
+        const slice = detailRows.slice(detailStart, detailStart + pickWin);
+        return window('VOCABULARY', slice, [['Enter', 'List'], ['↑↓', 'Scroll'], ['n', 'Note'], ['Esc', 'Close']],
+          detailMax ? `${detailStart + 1}–${detailStart + slice.length}/${detailRows.length}` : '');
+      }
+      const start = Math.max(0, Math.min(idx - Math.floor(pickWin / 2), entries.length - pickWin));
+      const view = entries.slice(start, start + pickWin).map((entry, i) => {
+        const selected = i + start === idx;
+        const text = oneLine(`${entry.word}  ·  ${entry.definition}`);
+        return (selected ? t.now : t.text)((selected ? '▸ ' : '  ') + padRow(trunc(text, inner - 2), inner - 2));
+      });
+      return window('VOCABULARY', view, [['Enter', 'Details'], ['n', 'Note'], ['d', 'Delete'], ['Esc', 'Close']], `${idx + 1} of ${entries.length}`);
+    }
+    if (!picker || !(mode === 'toc' || mode === 'marks' || mode === 'theme' || mode === 'font')) return null;
+    const { items, badges } = picker!;
+    const winStart = Math.max(0, Math.min(pickIdx - Math.floor(pickWin / 2), Math.max(0, items.length - pickWin)));
+    const heading = { toc: 'TABLE OF CONTENTS', marks: 'BOOKMARKS', theme: 'THEME', font: 'FONT' }[mode];
+    const position = items.length ? `${pickIdx + 1} of ${items.length}` : '';
+    const visibleItems = items.slice(winStart, winStart + pickWin);
+    const canSwitch = mode === 'font' && fontSwitchSupported();
+    const fontMessage = fontList === undefined ? 'Loading system fonts…'
+      : fontList === null ? 'Install fontconfig to list fonts.'
+      : !items.length ? 'No system fonts found.'
+      : canSwitch ? 'Reading fonts appear first.' : 'Apply the font in terminal settings.';
+    const action = mode === 'theme' ? 'Save' : mode === 'font' ? (canSwitch ? 'Apply' : 'Save') : 'Jump';
+    const keys: Command[] = [['Esc', mode === 'theme' ? 'Revert' : 'Back']];
+    if (items.length) keys.unshift(['Enter', action]);
+    const view = visibleItems.map((item, i) => {
+      const abs = winStart + i;
+      const selected = abs === pickIdx;
+      const badge = mode === 'theme' && inner < 53 ? THEMES[item].scheme : badges?.[abs];
+      const label = badge && badge !== 'other' && inner > 16 ? `  ${badge}` : '';
+      const available = inner - 2 - visualWidth(label);
+      const name = padRow(trunc(oneLine(item), available), available);
+      return selected ? t.now('▸ ' + name + label) : t.text('  ' + name) + t.secondary(label);
+    });
+    if (mode === 'font') view.unshift(t.secondary(trunc(fontMessage, inner)));
+    return window(heading, view, keys, position);
   }
 
-  function HelpOverlay({ win }: { win: number }): React.ReactElement {
-    const h = win;
-    const all = helpLines();
-    const maxScroll = Math.max(0, all.length - h);
-    const start = Math.max(0, Math.min(pickIdx, maxScroll));
-    const slice = all.slice(start, start + h);
-    return (
-      <Box flexDirection="column">
-        <Text>{t.rule(rule)}</Text>
-        {slice.map((l, i) => <Text key={i}>{l}</Text>)}
-        {maxScroll > 0 && <Text>{t.dim(` ${start + 1}–${start + slice.length} of ${all.length} · j/k or pgup/pgdn scroll · esc close`)}</Text>}
-      </Box>
-    );
-  }
-
-  function Picker({ mode, tick }: { mode: Exclude<Mode, 'read' | 'search'>; tick: number }): React.ReactElement {
-    void tick;
-    const { items, badges } = pickList();
-    const winStart = Math.max(0, Math.min(pickIdx - Math.floor(PICK_WINDOW() / 2), Math.max(0, items.length - PICK_WINDOW())));
-    const heading = mode === 'toc' ? 'TABLE OF CONTENTS'
-      : mode === 'marks' ? 'BOOKMARKS'
-      : mode === 'theme' ? 'THEME'
-      : 'FONT (best for reading first)';
-    return (
-      <Box flexDirection="column">
-        <Text>{t.rule(rule)}</Text>
-        <Text>{t.label(` ${heading}`)}</Text>
-        {mode === 'font' && !fontSwitchSupported() && (
-          <Text>{t.warning(` this terminal doesn't accept font switching from apps (only kitty/WezTerm do) — your pick is saved; set it in this terminal's own preferences. Font size: + / - keys, or zoom with Ctrl+= / Ctrl+-`)}</Text>
-        )}
-        {mode === 'font' && fontList === undefined && <Text>{t.secondary(' loading system fonts…')}</Text>}
-        {mode === 'font' && fontList === null && <Text>{t.error(' fc-list unavailable — install fontconfig (fonts still settable in your terminal)')}</Text>}
-        {items.slice(winStart, winStart + pickWin).map((item, i) => {
-          const abs = winStart + i;
-          const badge = badges?.[abs];
-          const badgeTxt = mode === 'theme'
-            ? (item === getThemeName() ? t.accent('· active')
-              : item === 'auto' ? t.secondary('· auto-detect')
-              : THEMES[item]?.scheme === 'light' ? t.secondary('· light terminal') : '')
-            : badge === 'reading' ? t.success('★ reading')
-            : badge === 'mono' ? t.secondary('mono')
-            : t.dim('');
-          return (
-            <Text key={`${abs}:${item}`}>
-              {abs === pickIdx
-                ? t.now(` ▸ ${trunc(item, Math.max(20, width - 24))}`)
-                : t.secondary(`   ${trunc(item, Math.max(20, width - 24))}`)}
-              {' '}
-              {badgeTxt}
-              {mode === 'font' && abs === pickIdx && !fontSwitchSupported() ? t.dim('  (no switch support here — saved anyway)') : ''}
-            </Text>
-          );
-        })}
-        <Text>{t.dim(` ${winStart + 1}–${Math.min(items.length, winStart + pickWin)} of ${items.length} · j/k move · pgup/pgdn · ⏎ pick · esc close`)}</Text>
-      </Box>
-    );
-  }
-
-  /**
-   * Dictionary panel — full-height scrollable window over a flat line list.
-   * Order per spec: word/pronunciation, pos, context meaning, definition,
-   * sentence, why-it-fits, synonyms, alt senses, source + AI status.
-   * Long entries (deep definitions, AI explain) scroll with PgUp/PgDn or J/K;
-   * the panel body always fits the terminal instead of spilling off-screen.
-   */
+  // The docked panel reserves two borders and a command or scroll row.
   function panelHeight(): number {
-    return Math.max(7, rows() - 5); // header + rule + hint + scroll indicator + spare
+    return popupLookup || screenReader ? dialog.capacity : frameH - 3;
   }
 
   function panelMaxScroll(): number {
-    return Math.max(0, buildPanelLines().length - panelHeight());
+    return Math.max(0, panelContent().lines.length - panelHeight());
   }
 
   function lookupWrap(txt: string | undefined, pw: number): string[] {
@@ -964,19 +1463,29 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
     return wrapText(safe.replace(/\s+/g, ' '), pw);
   }
 
-  function buildPanelLines(): string[] {
-    if (!panel) return [];
-    const pw = Math.max(20, panelW - 6);
+  // The ASCII prefix keeps the line left-aligned. The terminal orders the Persian run.
+  function pushFarsi(out: string[], farsi: import('../dict/types.js').FarsiTranslation | undefined, base: number): void {
+    if (!farsiOn || !farsi?.text) return;
+    out.push('');
+    lookupWrap(farsi.text, base - 5).forEach((l, i) => out.push(i === 0 ? t.accent(` FA · ${l}`) : t.accent(`     ${l}`)));
+    if (farsi.others) lookupWrap(farsi.others, base - 4).forEach((l) => out.push(t.dim(`   ${l}`)));
+  }
+
+  function panelContent(): { lines: string[]; explainStart: number } {
+    if (!panel) return { lines: [], explainStart: -1 };
+    const ai = analysis;
+    const base = Math.max(12, panelW - 4);
     const out: string[] = [];
+    let explainStart = -1;
     if (panel.kind === 'loading') {
-      out.push(t.secondary(` looking up “${trunc(panel.word, Math.max(10, pw - 10))}”…`));
-      return out;
+      lookupWrap(`Looking up “${panel.word}”…`, base).forEach(line => out.push(t.secondary(line)));
+      return { lines: out, explainStart };
     }
     if (panel.kind === 'notfound') {
-      out.push(t.warning(` “${trunc(panel.word, pw - 4)}”`));
-      if (panel.note) lookupWrap(panel.note, pw - 2).forEach((l) => out.push(t.dim(` ${l}`)));
-      else out.push(t.dim(' no definition found for this word'));
-      return out;
+      out.push(t.warning(trunc(panel.word, base)));
+      lookupWrap(panel.note || 'No definition found.', base).forEach(line => out.push(t.secondary(line)));
+      pushFarsi(out, panel.farsi, base);
+      return { lines: out, explainStart };
     }
     const entry = panel.result.entry!;
     const rawSenses: unknown = entry.senses;
@@ -984,106 +1493,114 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit 
       Array.isArray(rawSenses) ? rawSenses as never[] : [{ definition: '(entry has no usable definition)' }];
     const sense = senses[Math.max(0, Math.min(panel.senseIdx, senses.length - 1))] ?? senses[0]!;
 
-    // word head — can be long; wrap it too so nothing is clipped
-    const headText = trunc(panel.word, pw) + (typeof entry.phonetic === 'string' ? `  ${entry.phonetic}` : '');
-    out.push(t.label(headText));
-    out.push(t.dim(` ${typeof entry.lemma === 'string' ? entry.lemma : ''}`));
-    if (typeof sense.pos === 'string') out.push(t.accent(` ${sense.pos}`));
-    out.push(t.text(` ${typeof sense.definition === 'string' ? sense.definition : '(definition missing)'}`));
+    const headword = cleanWordToken(panel.word);
+    const headText = headword + (typeof entry.phonetic === 'string' ? `  ${entry.phonetic}` : '');
+    lookupWrap(headText, base).forEach(line => out.push(t.label(line)));
+    if (entry.lemma && entry.lemma !== headword.toLowerCase()) {
+      lookupWrap(`From ${entry.lemma}`, base).forEach(line => out.push(t.secondary(line)));
+    }
+    if (typeof sense.pos === 'string') lookupWrap(sense.pos, base - 2).forEach((l) => out.push(t.accent(` ${l}`)));
+    lookupWrap(typeof sense.definition === 'string' ? sense.definition : '(definition missing)', base - 2)
+      .forEach((l) => out.push(t.text(` ${l}`)));
+    pushFarsi(out, panel.farsi, base);
 
     if (sense.examples?.length) {
       out.push('');
-      lookupWrap(sense.examples[0]!, pw - 6).forEach((l, i) => out.push(t.dimItalic(`   ${i === 0 ? 'e.g. ' : '     '}${l}`)));
+      lookupWrap(sense.examples[0]!, base - 8).forEach((l, i) => out.push(t.dimItalic(`   ${i === 0 ? 'e.g. ' : '     '}${l}`)));
     }
     if (panel.sentence) {
       out.push('');
-      lookupWrap(`“${panel.sentence}”`, pw - 2).forEach((l) => out.push(t.dim(` ${l}`)));
+      lookupWrap(`“${panel.sentence}”`, base - 2).forEach((l) => out.push(t.dim(` ${l}`)));
     }
-    if (analysis) {
+    if (ai) {
+      explainStart = out.length;
       out.push('');
-      lookupWrap(analysis.explanation, pw - 5).forEach((l, i) => out.push(i === 0 ? t.highlight(` AI · ${l}`) : t.highlight(`     ${l}`)));
-      if (analysis.paraphrase) lookupWrap(analysis.paraphrase, pw - 4).forEach((l) => out.push(t.secondary(`    ${l}`)));
-      if (analysis.idiom) lookupWrap(analysis.idiom, pw - 4).forEach((l) => out.push(t.warning(`    ${l}`)));
-      if (analysis.ambiguous) out.push(t.warning('    multiple readings are plausible here'));
+      lookupWrap(ai.explanation, base - 5).forEach((l, i) => out.push(i === 0 ? t.highlight(` AI · ${l}`) : t.highlight(`     ${l}`)));
+      if (ai.paraphrase) lookupWrap(ai.paraphrase, base - 4).forEach((l) => out.push(t.secondary(`    ${l}`)));
+      if (ai.idiom) lookupWrap(ai.idiom, base - 4).forEach((l) => out.push(t.warning(`    ${l}`)));
+      if (ai.ambiguous) out.push(t.warning('    multiple readings are plausible here'));
     } else if (analysisNote) {
+      explainStart = out.length;
       out.push('');
-      lookupWrap(analysisNote, pw - 4).forEach((l, i) => out.push(t.dim(` ${i === 0 ? '' : '  '}${l}`)));
+      lookupWrap(analysisNote, base - 4).forEach((l, i) => out.push(t.dim(` ${i === 0 ? '' : '  '}${l}`)));
     }
     if (sense.synonyms?.length) {
       out.push('');
-      lookupWrap(sense.synonyms.join(', '), pw - 12).forEach((l, i) => out.push(t.secondary(` ${i === 0 ? 'synonyms: ' : '          '}${l}`)));
+      lookupWrap(sense.synonyms.join(', '), base - 11).forEach((l, i) => out.push(t.secondary(` ${i === 0 ? 'synonyms: ' : '          '}${l}`)));
     }
     if (senses.length > 1) {
       out.push('');
-      out.push(t.dim(` sense ${Math.min(panel.senseIdx, senses.length - 1) + 1}/${senses.length} · [ ] more meanings`));
+      lookupWrap(`sense ${Math.min(panel.senseIdx, senses.length - 1) + 1}/${senses.length} · ,/. more meanings`, base - 1)
+        .forEach((l) => out.push(t.dim(` ${l}`)));
     }
-    if (panel.result.phraseCandidates.length) out.push(t.accent(` phrase? “${panel.result.phraseCandidates[0]!}” — p to view`));
+    if (panel.result.phraseCandidates.length) {
+      lookupWrap(`p  Look up “${panel.result.phraseCandidates[0]!}”`, base - 1)
+        .forEach((l) => out.push(t.accent(` ${l}`)));
+    }
     out.push('');
-    out.push(t.dim(` source: ${[...(entry.sources ?? []), ...(analysis ? [`ai:${analysis.model}`] : [])].join(' + ')}`));
-    if (analysis) out.push(t.dim(' AI text is generated — not a dictionary definition'));
-    return out;
+    lookupWrap(`source: ${[...(entry.sources ?? []), ...(ai ? [`ai:${ai.model}`] : [])].join(' + ')}`, base - 1)
+      .forEach((l) => out.push(t.dim(` ${l}`)));
+    if (ai) lookupWrap('AI generated the explanation.', base - 2).forEach((l) => out.push(t.dim(` ${l}`)));
+    return { lines: out, explainStart };
   }
 
   function LookupPanel(): React.ReactElement {
     if (!panel) return <></>;
-    const ph = panelHeight();
-    const all = buildPanelLines();
-    const maxScroll = Math.max(0, all.length - ph);
+    const body = panelHeight();
+    const { lines } = panelContent();
+    const maxScroll = Math.max(0, lines.length - body);
     const start = Math.max(0, Math.min(panelScroll, maxScroll));
-    const slice = all.slice(start, start + ph);
+    const slice = lines.slice(start, start + body);
     return (
       <Box flexDirection="column">
-        <Text>{t.label(' DICTIONARY')}</Text>
-        <Text>{t.rule('·'.repeat(Math.max(12, panelW - 4)))}</Text>
-        {slice.map((l, i) => <Text key={i}>{l}</Text>)}
-        {maxScroll > 0 && <Text>{t.dim(` ${start + 1}–${start + slice.length} of ${all.length} lines · PgUp/PgDn or J/K scroll`)}</Text>}
-        <Text>{t.dim(' ⏎ lookup · e explain (LLM) · s save to vocab · p phrase · [ ] senses · esc close')}</Text>
+        <Text>{frameTop({ title: 'DICTIONARY', width: panelW })}</Text>
+        {slice.map((l, i) => <Text key={i}>{frameRow(l, panelW)}</Text>)}
+        {/* keep the panel full-height: short entries pad to the body budget so
+            the bottom edge sits at the terminal's last row like the other frames */}
+        {body > slice.length && Array.from({ length: body - slice.length }, (_, i) => <Text key={`p${i}`}>{frameRow('', panelW)}</Text>)}
+        <Text>{frameRow(maxScroll > 0
+          ? t.secondary(`${start + 1}–${start + slice.length} of ${lines.length}`)
+          : hints(panelW - 4, [['e', 'Explain'], ['s', 'Save'], ['p', 'Phrase']]), panelW)}</Text>
+        <Text>{frameBottom(panelW)}</Text>
       </Box>
     );
   }
 
-  function NotebookOverlay(): React.ReactElement {
-    if (!notebook) return <></>;
-    const winStart = Math.max(0, Math.min(notebook.idx - 2, Math.max(0, notebook.entries.length - pickWin)));
-    return (
-      <Box flexDirection="column">
-        <Text>{t.rule(rule)}</Text>
-        <Text>{t.label(` VOCABULARY (${notebook.entries.length})`)}</Text>
-        {notebook.detail ? (
-          <>
-            <Text>{t.label(` ${notebook.detail.word}`)}{t.dim(` → ${notebook.detail.lemma}${notebook.detail.sensePos ? ` · ${notebook.detail.sensePos}` : ''}`)}</Text>
-            <Text>{t.text(` ${notebook.detail.definition}`)}</Text>
-            <Text>{t.dimItalic(` “${trunc(notebook.detail.sentence, Math.max(40, width - 8))}”`)}</Text>
-            {notebook.detail.note && <Text>{t.accent(` note: ${notebook.detail.note}`)}</Text>}
-            <Text>{t.dim(` ${notebook.detail.bookTitle ?? 'unknown book'} · ${notebook.detail.location ?? ''} · added ${new Date(notebook.detail.addedAt).toLocaleDateString()}`)}</Text>
-          </>
-        ) : notebook.entries.length === 0 ? (
-          <Text>{t.secondary(' no saved words yet')}</Text>
-        ) : (
-          notebook.entries.slice(winStart, winStart + pickWin).map((e, i) => (
-            <Text key={e.id}>{winStart + i === notebook.idx
-              ? t.now(` ▸ ${trunc(e.word, 24)} — ${trunc(e.definition, Math.max(20, width - 34))}`)
-              : t.secondary(`   ${trunc(e.word, 24)} — ${trunc(e.definition, Math.max(20, width - 34))}`)}</Text>
-          ))
-        )}
-        <Text>{t.dim(' ⏎ details · n note · d delete · esc close')}</Text>
-      </Box>
-    );
-  }
-
-  function visibleLines(): string[] {
-    return lines.slice(lineOff, lineOff + page);
-  }
-  function globalPct(): number {
-    if (!SECLEN(sections)) return 0;
-    const per = 100 / SECLEN(sections);
-    const frac = lines.length ? lineOff / lines.length : 0;
-    return Math.min(100, Math.round(secIdx * per + frac * per));
-  }
 }
 
-function SECLEN(sections: DocSection[]): number { return Math.max(1, sections.length); }
-function trunc(s: string, n: number): string { return s.length > n ? s.slice(0, Math.max(1, n - 1)) + '…' : s; }
+function savedLine(section: DocSection, location: ProgressLocation, width: number): number {
+  const { textWidth, lineOff } = location;
+  if (!textWidth || textWidth === width || !lineOff) return Math.max(0, lineOff);
+  return reflowLine(layoutSection(section, textWidth), layoutSection(section, width), lineOff);
+}
+
+function vocabularyDetail(entry: VocabEntry, width: number): string[] {
+  const wrap = (text: string, style = t.text) => wrapText(oneLine(text), width).map(line => style(line));
+  const word = [entry.word, entry.lemma !== entry.word && entry.lemma, entry.sensePos].filter(Boolean).join('  ·  ');
+  const source = [entry.bookTitle, entry.location, new Date(entry.addedAt).toLocaleDateString()].filter(Boolean).join('  ·  ');
+  return [...wrap(word, t.label), ...wrap(entry.definition), '', ...wrap(`“${entry.sentence}”`, t.dimItalic),
+    ...(entry.note ? ['', ...wrap(entry.note, t.accent)] : []), '', ...wrap(source, t.secondary)];
+}
+
+function trunc(s: string, n: number): string { return truncVisual(s, n); }
+
+/**
+ * The word closest to a click column, when the click itself landed on a space
+ * or drifted off a word's edge (terminal cell rounding, mouse scaling).
+ * Distance is measured to the word's nearer edge; a tie (the click sits
+ * exactly between two words) prefers the word on the right — a click just
+ * before a word's first letter meant that word. The caller guarantees a
+ * non-empty line, so a click anywhere on a text row resolves to a word.
+ */
+function nearestWord(words: LineWord[], col: number): LineWord | null {
+  let best: LineWord | null = null;
+  let bestDist = Infinity;
+  for (const w of words) {
+    const d = col < w.start ? w.start - col : col >= w.end ? col - w.end + 1 : 0;
+    if (d < bestDist || (d === bestDist && best !== null && w.start > best.start)) { bestDist = d; best = w; }
+  }
+  return best;
+}
 
 /**
  * Render barrier: an overlay that throws (bad data shape, unexpected dictionary
@@ -1097,7 +1614,7 @@ class ErrorBarrier extends React.Component<{ label: string; children: React.Reac
     return { err: e instanceof Error ? e.message.slice(0, 140) : String(e) };
   }
   render(): React.ReactNode {
-    if (this.state.err) return <Text>{t.error(` ${this.props.label}: ${this.state.err} — esc recovers`)}</Text>;
+    if (this.state.err) return <Text>{t.error(` ${this.props.label}: ${this.state.err}. Press Esc to close.`)}</Text>;
     return this.props.children;
   }
 }

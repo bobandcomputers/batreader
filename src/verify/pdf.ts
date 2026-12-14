@@ -1,7 +1,9 @@
 /**
- * PDF validation + text extraction via pdf-parse (lazy-loaded).
+ * PDF validation + text extraction via pdf-parse's bundled pdf.js (lazy-loaded).
  * Scanned detection: words-per-page ratio. No OCR here — reader handles opt-in later.
  */
+
+import { createRequire } from 'node:module';
 
 export interface PdfValidation {
   ok: boolean;
@@ -12,6 +14,23 @@ export interface PdfValidation {
 }
 
 const PDF_HEADER = '%PDF';
+
+/* The bundled pdf.js build pdf-parse ships (pinned to its default version).
+ * Required lazily and directly — pdf-parse itself never exposes the document
+ * object, and the outline/metadata/per-page text all need it. */
+let pdfjs: any = null;
+async function pdfjsLib(): Promise<any> {
+  if (pdfjs) return pdfjs;
+  const req = createRequire(import.meta.url);
+  pdfjs = req('pdf-parse/lib/pdf.js/v1.10.100/build/pdf.js');
+  pdfjs.disableWorker = true;
+  return pdfjs;
+}
+
+async function pdfjsDoc(body: Uint8Array): Promise<any> {
+  const lib = await pdfjsLib();
+  return lib.getDocument(Buffer.from(body));
+}
 
 export async function validatePdfContent(body: Uint8Array): Promise<PdfValidation> {
   const head = new TextDecoder('latin1').decode(body.slice(0, 8));
@@ -27,6 +46,98 @@ export async function validatePdfContent(body: Uint8Array): Promise<PdfValidatio
   const warnings: string[] = [];
   if (text.includes('\f') === false && pages > 3) warnings.push('page_breaks_unavailable');
   return { ok: pages > 0 || words > 0, pages, words, text, warnings };
+}
+
+export interface PdfPages {
+  count: number;
+  /** Extracted text per page, 0-based index = page − 1. */
+  pages: string[];
+  title?: string;
+  author?: string;
+}
+
+/**
+ * Per-page text extraction straight from pdf.js. pdf-parse's output has no
+ * page boundaries (its pages are joined with '\n\n'), so "Page N" sections
+ * built from it are fake — this is the real thing: one section per PDF page,
+ * plus the document's embedded title/author for the library listing.
+ */
+export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
+  const head = new TextDecoder('latin1').decode(body.slice(0, 8));
+  if (!head.startsWith(PDF_HEADER)) throw new Error('not a pdf (bad header)');
+  const doc = await pdfjsDoc(body);
+  try {
+    const pages: string[] = [];
+    for (let i = 1; i <= doc.numPages; i++) {
+      const page = await doc.getPage(i);
+      const tc = await page.getTextContent({ normalizeWhitespace: false, disableCombineTextItems: false });
+      // line assembly identical to pdf-parse's render_page: items sharing a
+      // baseline y continue the line, a new y starts one
+      let lastY: number | undefined;
+      let text = '';
+      for (const item of tc.items) {
+        const y = item.transform[5];
+        if (lastY === undefined || lastY === y) text += item.str;
+        else text += '\n' + item.str;
+        lastY = y;
+      }
+      pages.push(text);
+      page.cleanup?.();
+    }
+    const meta = await doc.getMetadata().catch(() => null);
+    const clean = (s: unknown): string | undefined =>
+      typeof s === 'string' && s.trim() ? s.replace(/\s+/g, ' ').trim().slice(0, 200) : undefined;
+    return {
+      count: doc.numPages,
+      pages,
+      title: clean((meta as any)?.info?.Title),
+      author: clean((meta as any)?.info?.Author),
+    };
+  } finally {
+    doc.destroy?.();
+  }
+}
+
+export interface PdfOutlineEntry {
+  title: string;
+  /** 1-based page the outline item points at. */
+  page: number;
+}
+
+/**
+ * The PDF's embedded outline (bookmarks) — real chapter titles with their
+ * pages. Top level only (a book's chapters); a lone top-level item wrapping
+ * everything under a "Contents" node is unwrapped first. Unresolvable
+ * destinations are skipped, never fatal.
+ */
+export async function pdfOutline(body: Uint8Array): Promise<PdfOutlineEntry[]> {
+  try {
+    const doc = await pdfjsDoc(body);
+    try {
+      let items = await doc.getOutline();
+      if (!Array.isArray(items) || items.length === 0) return [];
+      if (items.length === 1 && Array.isArray(items[0]!.items) && items[0]!.items.length > 1) {
+        items = items[0]!.items; // a "Contents" node wrapping the real chapters
+      }
+      const out: PdfOutlineEntry[] = [];
+      for (const item of items.slice(0, 500)) {
+        const title = typeof item?.title === 'string' ? item.title.replace(/\s+/g, ' ').trim() : '';
+        if (!title) continue;
+        try {
+          let dest = item.dest;
+          if (typeof dest === 'string') dest = await doc.getDestination(dest);
+          if (!Array.isArray(dest) || !dest[0]) continue;
+          const pageIdx = await doc.getPageIndex(dest[0]); // 0-based
+          out.push({ title: title.slice(0, 80), page: pageIdx + 1 });
+        } catch { /* unresolvable destination — skip the entry */ }
+      }
+      return out;
+    } finally {
+      doc.destroy?.();
+    }
+  } catch {
+    return []; // no outline, or a pdf.js too old to give one — the fallbacks handle it
+  }
 }
 
 /** Reader path: extract document sections (split on form-feed page markers when present). */

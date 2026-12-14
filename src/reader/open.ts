@@ -1,11 +1,10 @@
 /**
- * Reader content pipeline: URL → content (local cache first, guarded fetch
- * second) → ReaderDocument. Opened books are saved locally with a meta record
- * and registered in the library, so re-reading never re-downloads. Reuses the
- * verification guard and magic-byte sniffing.
+ * Reader content pipeline: local file → content (saved copy first) →
+ * ReaderDocument. batreader reads books already on disk — no web fetching.
+ * Opened books are registered in the library (and their bytes saved), so
+ * re-reading is instant even if the original file later moves.
  */
 
-import { guardedFetch, GuardError } from '../content/fetch.js';
 import { stat as statFile } from 'node:fs/promises';
 import { sniff } from '../verify/sniff.js';
 import { sha256Hex } from '../util/hash.js';
@@ -15,10 +14,45 @@ import path from 'node:path';
 import type { ReaderDocument } from './doc-model.js';
 import { stableIdFor } from './doc-model.js';
 import { extractHtml } from '../content/extract.js';
-import { parseLanding, pickArchiveFile, archiveDownloadUrl, gutenbergTextUrl } from './resolve.js';
 import { upsertLibrary, syncLibraryProgress } from './library.js';
 import { readEpubContent } from './formats/epub-reader.js';
-import { pdfSections } from '../verify/pdf.js';
+import { isChapterHeading, TXT_CHAPTER_MAX_HEADINGS } from './txt-chapters.js';
+import { txtSections } from './txt-chapters.js';
+
+/** PDF outline → document TOC: a chapter's page maps to the READING CHUNK
+ * containing it (sections span `perChunk` pages starting at page 1), duplicates
+ * collapse, and a list that did not survive the mapping returns empty so the
+ * heading fallback gets its chance. */
+function outlineToToc(outline: { title: string; page: number }[], sectionCount: number, perChunk: number): ReaderDocument['toc'] {
+  const seen = new Set<number>();
+  const toc: ReaderDocument['toc'] = [];
+  for (const item of [...outline].sort((a, b) => a.page - b.page)) {
+    const sectionIdx = Math.min(Math.max(0, Math.floor((item.page - 1) / perChunk)), sectionCount - 1);
+    if (seen.has(sectionIdx)) continue;
+    seen.add(sectionIdx);
+    toc.push({ title: item.title, sectionIdx });
+  }
+  return toc.length >= 2 ? toc : [];
+}
+
+/** Heading-based fallback: a chapter start is a PAGE whose first blocks look
+ * like a chapter heading ("Chapter 7", "7. The Data Link Layer", فصل …); the
+ * jump lands on the chunk containing that page. */
+function detectPdfChapters(chunks: Array<{ pages: string[] }>): ReaderDocument['toc'] {
+  const toc: ReaderDocument['toc'] = [];
+  for (let chunkIdx = 0; chunkIdx < chunks.length && toc.length <= TXT_CHAPTER_MAX_HEADINGS; chunkIdx++) {
+    for (const pageText of chunks[chunkIdx]!.pages) {
+      const blocks = pageText.split(/\n{2,}/);
+      let hit: string | null = null;
+      for (const block of blocks.slice(0, 2)) {
+        const firstLine = (block.split('\n')[0] ?? '').replace(/[ \t]+/g, ' ').trim();
+        if (isChapterHeading(firstLine)) { hit = firstLine.replace(/\s*[.:]$/, ''); break; }
+      }
+      if (hit) { toc.push({ title: hit, sectionIdx: chunkIdx }); break; } // first heading in this chunk wins
+    }
+  }
+  return toc.length >= 2 ? toc : [];
+}
 
 export interface OpenResult {
   doc: ReaderDocument;
@@ -33,10 +67,14 @@ export async function writeContentCacheFile(dir: string, meta: Omit<ContentMeta,
   await writeFile(path.join(dir, 'meta.json'), JSON.stringify({ ...meta, savedAt: Date.now() } satisfies ContentMeta), 'utf8');
 }
 
-export async function openForReading(bookId: string, url: string, opts: { format?: string; rawOverride?: Uint8Array } = {}): Promise<OpenResult> {
+export async function openForReading(bookId: string, source: string, opts: { format?: string; rawOverride?: Uint8Array } = {}): Promise<OpenResult> {
   const warnings: string[] = [];
+  if (/^https?:\/\//i.test(source)) {
+    // batreader is a local reader: books come from disk (or a saved copy),
+    // never from the network
+    throw new Error('batreader opens local files only — import the book with `batreader import <file>` and read it from the library');
+  }
   let raw: Uint8Array;
-  let effectiveUrl = url;
   let metaTitle: string | undefined;
   let metaAuthor: string | undefined;
 
@@ -46,26 +84,19 @@ export async function openForReading(bookId: string, url: string, opts: { format
     const cached = await readContentCache(bookId);
     if (cached) {
       raw = cached.raw;
-      effectiveUrl = cached.meta.effectiveUrl;
       metaTitle = cached.meta.title;
       metaAuthor = cached.meta.author;
     } else {
-      const resolved = await resolveLanding(url, warnings);
-      effectiveUrl = resolved?.url ?? url;
-      metaTitle = resolved?.title;
-      metaAuthor = resolved?.author;
-      // local files (imported books, direct paths) never go through the HTTP guard
-      raw = isLocalPath(effectiveUrl) ? await readLocalFile(effectiveUrl) : await fetchRaw(effectiveUrl, warnings);
-      await writeContentCache(bookId, raw, { effectiveUrl, requestUrl: url, title: metaTitle, author: metaAuthor });
+      raw = await readLocalFile(source);
+      await writeContentCache(bookId, raw, { effectiveUrl: source, requestUrl: source, title: metaTitle, author: metaAuthor });
     }
   }
   const fingerprint = sha256Hex(raw.slice(0, 65_536)) + '-' + sha256Hex(raw).slice(0, 8);
 
-  const built = await buildDocument(bookId, effectiveUrl, raw, opts.format, metaTitle, metaAuthor, warnings);
+  const built = await buildDocument(bookId, source, raw, opts.format, metaTitle, metaAuthor, warnings);
   if (!opts.rawOverride) {
     upsertLibrary({
-      bookId, url: effectiveUrl, sourceUrl: url,
-      format: built.doc.format, sizeBytes: raw.length, sections: built.doc.sections.length,
+      bookId, url: source, format: built.doc.format, sizeBytes: raw.length, sections: built.doc.sections.length,
       title: built.doc.meta.title ?? metaTitle, author: built.doc.meta.author ?? metaAuthor,
     });
     void syncLibraryProgress(bookId);
@@ -75,43 +106,71 @@ export async function openForReading(bookId: string, url: string, opts: { format
 
 async function buildDocument(
   bookId: string,
-  url: string,
+  source: string,
   raw: Uint8Array,
   formatHint: string | undefined,
   metaTitle: string | undefined,
   metaAuthor: string | undefined,
   warnings: string[],
 ): Promise<{ doc: ReaderDocument; warnings: string[] }> {
-  const kind = sniff(raw, contentTypeHint(url, formatHint));
+  const kind = sniff(raw, contentTypeHint(source, formatHint));
   if (kind === 'epub' || kind === 'zip') {
     const doc = await readEpubContent(bookId, raw);
     return {
-      doc: { ...doc, meta: { title: doc.meta.title ?? metaTitle, author: doc.meta.author ?? metaAuthor, sourceUrl: url } },
+      doc: { ...doc, meta: { title: doc.meta.title ?? metaTitle, author: doc.meta.author ?? metaAuthor, sourceUrl: source } },
       warnings: [...warnings, ...doc.warnings],
     };
   }
   if (kind === 'pdf') {
-    const { validatePdfContent } = await import('../verify/pdf.js');
-    const v = await validatePdfContent(raw).catch(() => null);
-    if (!v || !v.ok) throw new Error('invalid or unreadable pdf');
+    // true per-page extraction (pdf-parse's joined text has no page
+    // boundaries) + the embedded outline for a real chapter list
+    const { pdfPages, pdfOutline } = await import('../verify/pdf.js');
+    const pdf = await pdfPages(raw).catch(() => null);
+    if (!pdf || pdf.pages.length === 0) throw new Error('invalid or unreadable pdf');
     // scanned detection: little or no extractable text. Keep whatever text
     // exists readable, flag for opt-in OCR instead of failing the document.
-    const scanned = v.words < Math.max(10, v.pages * 10);
+    const words = pdf.pages.reduce((n, t) => n + (t.match(/\S+/g)?.length ?? 0), 0);
+    const scanned = words < Math.max(10, pdf.pages.length * 10);
     if (scanned) warnings.push('little/no extractable text — likely scanned; OCR is opt-in (O in reader)');
-    else if (v.pages > 0 && v.words / v.pages < 60) warnings.push('sparse text per page — possibly scanned');
-    const sections = pdfSections(v.text ?? '', v.pages).map((s, i) => ({
-      stableId: stableIdFor(bookId, i, `p${s.page}`),
+    else if (words / pdf.pages.length < 60) warnings.push('sparse text per page — possibly scanned');
+
+    // Pages are grouped into reading chunks: a single PDF page is barely a
+    // screen of text, so one-section-per-page makes every scroll gesture hop
+    // page-to-page with half-empty screens between. A handful of pages per
+    // section keeps scrolling continuous (the flow logic lives at chunk
+    // edges); chapter jumps stay page-accurate via pageToSection.
+    const perChunk = Math.max(1, Math.min(10, Math.ceil(pdf.pages.length / 200)));
+    const chunks: Array<{ blocks: string[]; pages: string[]; firstPage: number; lastPage: number }> = [];
+    for (let i = 0; i < pdf.pages.length; i += perChunk) {
+      const pageTexts = pdf.pages.slice(i, i + perChunk);
+      chunks.push({
+        blocks: pageTexts.join('\n\n').split(/\n{2,}/).map((b) => b.replace(/[ \t]+/g, ' ').trim()).filter((b) => b.length > 1),
+        pages: pageTexts,
+        firstPage: i + 1,
+        lastPage: Math.min(pdf.pages.length, i + perChunk),
+      });
+    }
+    const sections = chunks.map((c, i) => ({
+      stableId: stableIdFor(bookId, i, `p${c.firstPage}`),
       kind: 'implicit' as const,
-      blocks: s.blocks,
-      page: s.page,
+      blocks: c.blocks,
+      page: c.firstPage,
+      pageEnd: c.lastPage,
     }));
+
+    // chapter list: the PDF's own outline (bookmarks) first — real titles,
+    // real pages. Without one, chapter-shaped headings detected on page tops
+    // (same heuristics the txt reader uses) group the pages instead. With
+    // neither, the sidebar falls back to grouped page ranges (reader side).
+    let toc: ReaderDocument['toc'] = outlineToToc(await pdfOutline(raw).catch(() => []), chunks.length, perChunk);
+    if (toc.length < 2) toc = detectPdfChapters(chunks);
     return {
       doc: {
         bookId, format: 'pdf',
-        meta: { title: metaTitle, author: metaAuthor, sourceUrl: url },
-        toc: [],
+        meta: { title: pdf.title ?? metaTitle, author: pdf.author ?? metaAuthor, sourceUrl: source },
+        toc,
         sections,
-        warnings: [...warnings, ...v.warnings],
+        warnings,
         needsOcr: scanned,
       },
       warnings,
@@ -129,7 +188,7 @@ async function buildDocument(
       return {
         doc: {
           bookId, format: 'html',
-          meta: { title: metaTitle ?? text.title, author: metaAuthor, sourceUrl: url },
+          meta: { title: metaTitle ?? text.title, author: metaAuthor, sourceUrl: source },
           toc: sections.filter((s) => s.title && s.kind === 'chapter').map((s, i) => ({ title: s.title!, sectionIdx: sections.indexOf(s) || i })),
           sections,
           warnings: [...warnings, ...(text.wordCount < 400 ? ['page has little text'] : [])],
@@ -137,12 +196,13 @@ async function buildDocument(
         warnings,
       };
     }
+    const txt = txtSections(new TextDecoder('utf-8', { fatal: false }).decode(raw), bookId, (idx, hint) => stableIdFor(bookId, idx, hint));
     return {
       doc: {
         bookId, format: 'txt',
-        meta: { title: metaTitle, author: metaAuthor, sourceUrl: url },
-        toc: [],
-        sections: plainTextSections(new TextDecoder('utf-8', { fatal: false }).decode(raw), bookId),
+        meta: { title: metaTitle, author: metaAuthor, sourceUrl: source },
+        toc: txt.toc,
+        sections: txt.sections,
         warnings,
       },
       warnings,
@@ -160,7 +220,7 @@ function contentDir(bookId: string): string {
 async function readContentCache(bookId: string): Promise<{ raw: Uint8Array; meta: ContentMeta } | null> {
   try {
     const meta = JSON.parse(await readFile(path.join(contentDir(bookId), 'meta.json'), 'utf8')) as ContentMeta;
-    if (!meta?.effectiveUrl) return null; // legacy cache without provenance — refetch once
+    if (!meta?.effectiveUrl) return null;
     const raw = new Uint8Array(await readFile(path.join(contentDir(bookId), 'raw.bin')));
     if (!raw.length) return null;
     return { raw, meta };
@@ -176,12 +236,8 @@ async function writeContentCache(bookId: string, raw: Uint8Array, meta: Omit<Con
     await writeFile(path.join(dir, 'raw.bin'), raw);
     await writeContentCacheFile(dir, meta);
   } catch {
-    // cache write is best-effort; reading still works, it just re-downloads next time
+    // cache write is best-effort; reading still works, it just re-reads next time
   }
-}
-
-function isLocalPath(url: string): boolean {
-  return !/^https?:\/\//i.test(url);
 }
 
 const LOCAL_CAP_BYTES = 80 * 1024 * 1024;
@@ -193,75 +249,11 @@ async function readLocalFile(p: string): Promise<Uint8Array> {
   return new Uint8Array(await readFile(p));
 }
 
-async function fetchRaw(url: string, warnings: string[]): Promise<Uint8Array> {
-  try {
-    const res = await guardedFetch(url, { maxBytes: 80 * 1024 * 1024, timeoutMs: 60_000 });
-    if (res.status >= 400) throw new Error(`http ${res.status}`);
-    if (!res.bytes.length) throw new Error('empty response');
-    if (res.truncated) warnings.push('download truncated at size cap — content may be partial');
-    return res.bytes;
-  } catch (e) {
-    if (e instanceof GuardError) throw new Error(`blocked: ${e.code} (${e.message})`);
-    throw e;
-  }
-}
-
-/**
- * Details/ebook pages name a book but rarely contain its text. Resolve known
- * landing pages to the real content file before the download, using each
- * site's public metadata API. Returns null when the URL is already content.
- */
-async function resolveLanding(
-  url: string,
-  warnings: string[],
-): Promise<{ url: string; title?: string; author?: string } | null> {
-  const landing = parseLanding(url);
-  try {
-    if (landing.kind === 'archive') {
-      const res = await guardedFetch(`https://archive.org/metadata/${encodeURIComponent(landing.itemId)}`, {
-        timeoutMs: 15_000, maxBytes: 4 * 1024 * 1024, accept: 'application/json',
-      });
-      if (res.status >= 400) return null;
-      const data = JSON.parse(new TextDecoder().decode(res.bytes)) as {
-        files?: { name: string; format?: string; size?: string }[];
-        metadata?: { title?: string | string[]; creator?: string | string[] };
-      };
-      const best = pickArchiveFile(data.files ?? []);
-      if (!best) return null;
-      const first = (v?: string | string[]): string | undefined => Array.isArray(v) ? v[0] : v;
-      return {
-        url: archiveDownloadUrl(landing.itemId, best),
-        title: first(data.metadata?.title),
-        author: first(data.metadata?.creator),
-      };
-    }
-    if (landing.kind === 'gutenberg') {
-      // the txt URL is stable; title/author arrive from the provider metadata when known
-      return { url: gutenbergTextUrl(landing.ebookId) };
-    }
-  } catch {
-    warnings.push('landing-page resolution failed — reading the page itself instead');
-    return null;
-  }
-  return null;
-}
-
-function contentTypeHint(url: string, format?: string): string | undefined {
-  const m = url.split('?')[0].match(/\.([a-z0-9]{2,5})$/i);
+function contentTypeHint(source: string, format?: string): string | undefined {
+  const m = source.split('?')[0].match(/\.([a-z0-9]{2,5})$/i);
   const ext = (m?.[1] ?? format ?? '').toLowerCase();
   if (ext === 'epub') return 'application/epub+zip';
   if (ext === 'pdf') return 'application/pdf';
   if (ext === 'txt' || ext === 'htm' || ext === 'xhtml' || ext === 'html') return 'text/plain';
   return undefined;
-}
-
-function plainTextSections(text: string, bookId: string): ReaderDocument['sections'] {
-  const paras = text.split(/\n\s*\n+/).map((p) => p.replace(/[ \t]+/g, ' ').trim()).filter(Boolean);
-  if (paras.length === 0) return [{ stableId: stableIdFor(bookId, 0), kind: 'implicit', blocks: [] }];
-  const per = 8;
-  const sections: ReaderDocument['sections'] = [];
-  for (let i = 0; i < paras.length; i += per) {
-    sections.push({ stableId: stableIdFor(bookId, sections.length), kind: 'implicit', blocks: paras.slice(i, i + per) });
-  }
-  return sections;
 }

@@ -19,6 +19,12 @@ export interface DictEntry {
 
 export type LookupOrigin = 'seed' | 'cache' | 'online';
 
+/** Persian translation (abadis.ir) attached to a lookup when dict.farsi is on. */
+export interface FarsiTranslation {
+  text: string;        // the primary 'معنی' row, Persian equivalents comma-separated
+  others?: string;     // the 'معانی دیگر' row when the page has one
+}
+
 export interface LookupResult {
   entry: DictEntry | null;           // null + notFound = genuinely missing everywhere
   notFound: boolean;

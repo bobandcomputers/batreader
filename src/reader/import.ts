@@ -5,6 +5,7 @@
  */
 
 import { stat, copyFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { sha1Hex } from '../util/hash.js';
 import { cacheDir, ensureDir } from '../paths.js';
@@ -12,7 +13,8 @@ import { upsertLibrary } from './library.js';
 import { writeContentCacheFile } from './open.js';
 
 const IMPORT_CAP_BYTES = 80 * 1024 * 1024; // same cap as guarded downloads
-const SUPPORTED = new Set(['.txt', '.epub', '.pdf', '.html', '.htm', '.md']);
+/** Book file types both import and the local-disk scan accept. */
+export const SUPPORTED = new Set(['.txt', '.epub', '.pdf', '.html', '.htm', '.md']);
 
 export interface ImportOutcome {
   bookId: string;
@@ -27,7 +29,7 @@ export interface ImportReport {
 
 export async function importLocalBook(rawPath: string): Promise<ImportReport> {
   const report: ImportReport = { imported: [], failed: [] };
-  const source = path.resolve(rawPath.replace(/^~/, process.env.HOME ?? '~'));
+  const source = path.resolve(rawPath.replace(/^~(?=[/\\]|$)/, () => homedir()));
   let st;
   try {
     st = await stat(source);
@@ -45,14 +47,12 @@ export async function importLocalBook(rawPath: string): Promise<ImportReport> {
     const dir = path.join(cacheDir(), 'content', bookId);
     await ensureDir(dir);
     await copyFile(source, path.join(dir, 'raw.bin'));
-    await writeContentCacheFile(dir, { effectiveUrl: source, requestUrl: source, title: path.basename(source, ext) });
-
-    const title = path.basename(source, ext);
+    const title = path.parse(source).name;
+    await writeContentCacheFile(dir, { effectiveUrl: source, requestUrl: source, title });
     await upsertLibrary({
       bookId, url: source, sourceUrl: source,
       format: ext.replace('.', ''),
-      sizeBytes: st.size, sections: 0,
-      title,
+      sizeBytes: st.size,
     });
     report.imported.push({ bookId, path: source, title });
   } catch (e) {

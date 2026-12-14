@@ -11,8 +11,8 @@ import { deleteProgress, loadProgress } from './persistence.js';
 
 export interface LibraryEntry {
   bookId: string;
-  url: string;           // effective content URL (post landing-resolution)
-  sourceUrl: string;     // what the user actually selected (landing page or file)
+  url: string;           // where the bytes live: the file path (or the saved source of an imported book)
+  sourceUrl?: string;    // original path before an import moved it into the library
   title?: string;
   author?: string;
   format: string;
@@ -36,8 +36,8 @@ export async function loadLibrary(): Promise<Record<string, LibraryEntry>> {
   }
 }
 
-/** Returns the chained write so callers that need the entry visible can await it. */
-export function upsertLibrary(input: Pick<LibraryEntry, 'bookId' | 'url' | 'sourceUrl' | 'format' | 'sizeBytes' | 'sections'> & { title?: string; author?: string }): Promise<void> {
+/** Import can refresh the saved copy before the reader has parsed its metadata. */
+export function upsertLibrary(input: Pick<LibraryEntry, 'bookId' | 'url' | 'sourceUrl' | 'format' | 'sizeBytes' | 'title' | 'author'> & { sections?: number }): Promise<void> {
   const run = saveChain.then(async () => {
     await ensureDir(stateDir());
     await sweepStaleTmp(stateDir());
@@ -48,8 +48,9 @@ export function upsertLibrary(input: Pick<LibraryEntry, 'bookId' | 'url' | 'sour
     const prev = all[input.bookId];
     all[input.bookId] = {
       ...input,
-      title: input.title ?? prev?.title,
+      title: input.title ?? prev?.title ?? path.parse(input.url).name,
       author: input.author ?? prev?.author,
+      sections: input.sections ?? prev?.sections ?? 0,
       addedAt: prev?.addedAt ?? Date.now(),
       lastOpenedAt: Date.now(),
       lastSectionIdx: prev?.lastSectionIdx,

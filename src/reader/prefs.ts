@@ -13,6 +13,9 @@ export interface ReaderPrefs {
   fontPt?: number;    // font size (only applicable where the terminal accepts font switching)
   wpm?: number;       // RSVP words-per-minute
   scrollLps?: number; // auto-scroll lines per second
+  farsi?: boolean;    // Persian translations (abadis) in the lookup panel — set by the in-reader toggle
+  mouse?: boolean;    // mouse support in the reader (click = translate, wheel = scroll) — set by the in-reader toggle
+  localFolders?: string[]; // extra folders the local-book scan covers, picked by the user (library screen, F key)
 }
 
 function file(): string {

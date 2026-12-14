@@ -12,7 +12,7 @@ import { readCache, writeCache } from './cache.js';
 import { fetchOnline } from './online.js';
 import type { DictConfig } from '../config.js';
 
-/** Look a word up through the layers. `neighbors` are the words beside it on the line (for phrases). */
+/** Adjacent words in the same paragraph can form a phrase with the headword. */
 export async function lookup(rawWord: string, cfg: DictConfig, neighbors?: { prev?: string; next?: string }): Promise<LookupResult> {
   const headword = cleanWordToken(rawWord);
   const result: LookupResult = { entry: null, notFound: false, fromCache: false, wentOnline: false, phraseCandidates: detectPhrases(headword, neighbors) };
@@ -61,7 +61,7 @@ export async function lookup(rawWord: string, cfg: DictConfig, neighbors?: { pre
     result.notFound = true;
     result.note = lastOnline === 'not_found'
       ? 'no definition found locally or online'
-      : 'no definition found — the online source is unreachable right now (will retry automatically)';
+      : 'No local definition. The online dictionary is unreachable.';
     return result;
   }
 

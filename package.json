@@ -1,40 +1,66 @@
 {
-  "name": "cli-book-finder",
-  "version": "0.2.0",
-  "description": "Search the web and your own configured sources for books; verify real availability; read them in a fast terminal reader.",
+  "name": "batreader",
+  "version": "0.4.3",
+  "description": "A terminal book reader and library for books already on your disk — resume reading, click-to-translate, saved vocabulary.",
   "type": "module",
-  "private": true,
   "bin": {
-    "bookfind": "dist/src/cli.js"
+    "batreader": "dist/src/cli.js"
   },
   "engines": {
-    "node": ">=20.6"
+    "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/src/cli.js",
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/src/cli.js', 0o755)\"",
+    "package": "npm run build && node packaging/build.mjs",
+    "test:install": "node packaging/test-install.mjs",
     "dev": "tsx src/cli.tsx",
-    "test": "node --import tsx --test test/normalize.test.ts test/similarity.test.ts test/sniff.test.ts test/classify.test.ts test/httpguard.test.ts test/reader.test.ts test/reader-features.test.ts test/resolve.test.ts test/appearance.test.ts test/speed.test.ts test/library.test.ts test/dict.test.ts test/input-text.test.ts",
-    "bench": "tsx bench/run.ts",
-    "smoke": "tsx src/cli.tsx --json --profile fast"
+    "test": "node --import tsx --test \"test/*.test.ts\"",
+    "prepublishOnly": "npm test",
+    "prepare": "npm run build"
   },
   "dependencies": {
     "chalk": "^5.4.1",
     "commander": "^12.1.0",
-    "ink": "^5.2.1",
+    "ink": "^8.0.0",
+    "jpeg-js": "^0.4.4",
     "jszip": "^3.10.1",
     "node-html-parser": "^6.1.13",
     "pdf-parse": "^1.1.1",
-    "react": "^18.3.1",
+    "pngjs": "^7.0.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "slice-ansi": "^10.0.0",
+    "string-width": "^8.3.0",
     "yaml": "^2.5.1"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
     "@types/pdf-parse": "^1.1.4",
-    "@types/react": "^18.3.12",
+    "@types/pngjs": "^6.0.5",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "0.28.2",
     "tsx": "^4.19.0",
     "typescript": "^5.6.3"
   },
   "allowScripts": {
     "esbuild@0.28.2": true
-  }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "author": "Bob",
+  "keywords": [
+    "books",
+    "ebook",
+    "epub",
+    "pdf",
+    "terminal",
+    "reader",
+    "cli",
+    "speed-reading"
+  ]
 }

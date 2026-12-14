@@ -1,6 +1,6 @@
 /**
- * Context-aware sense analysis — optional, LLM-backed, reusing the existing
- * rank/llm.ts provider configuration (cfg.llm + OPENAI_API_KEY). The model
+ * Context-aware sense analysis — optional, LLM-backed (cfg.llm +
+ * OPENAI_API_KEY). The model
  * receives ONLY the word, its sentence, and dictionary senses; output is
  * strictly validated and always labeled AI-generated. Failures fall back to
  * plain dictionary content, never block it. Results are cached per
@@ -23,7 +23,7 @@ export interface ContextResult {
 
 export async function explainInContext(word: string, entry: DictEntry | null, sentence: string, cfg: AppConfig): Promise<ContextResult> {
   const key = process.env.OPENAI_API_KEY;
-  if (!cfg.llm.enabled || !key) return { analysis: null, unavailable: 'LLM disabled — enable it in config (llm.enabled or BOOKFIND_LLM=1) with OPENAI_API_KEY set' };
+  if (!cfg.llm.enabled || !key) return { analysis: null, unavailable: 'Explanations are off. Enable llm.enabled and set OPENAI_API_KEY.' };
 
   // context cache: same word in a different sentence never reuses an answer
   const cacheKey = createHash('sha1').update(`${entry?.lemma ?? word}|${sentence}|${cfg.llm.model}|${PROMPT_VERSION}`).digest('hex');
@@ -32,7 +32,7 @@ export async function explainInContext(word: string, entry: DictEntry | null, se
 
   try {
     const analysis = await queryLlm(word, entry, sentence, cfg, key);
-    if (!analysis) return { analysis: null, unavailable: 'the model could not produce a usable reading — showing dictionary senses only' };
+    if (!analysis) return { analysis: null, unavailable: 'No explanation available for this sentence.' };
     await writeCtxCache(cacheKey, analysis);
     return { analysis };
   } catch (e) {

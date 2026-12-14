@@ -1,58 +1,77 @@
 #!/usr/bin/env node
 /**
- * CLI — `bookfind [query]` interactive; --json mechanical mode;
- * `bookfind read <url>`, `bookfind bench`, `bookfind cache`.
+ * CLI — `batreader` opens the library; `batreader read <file>` jumps
+ * straight into the reader; `import`, `vocab`, `cache` maintain the local
+ * collection. batreader reads books already on disk — no web sources.
  */
 
-import { Command, Option } from 'commander';
+import { Command } from 'commander';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { runSearch } from './run-search.js';
 import { openForReading } from './reader/open.js';
 import { sha1Hex } from './util/hash.js';
-import { verifyCachePrune } from './verify/cache.js';
-import { notesForJson } from './cli-json.js';
-import { detectBackgroundOsc, setDetectedBackground } from './ui/theme.js';
+import { mouseRouter } from './ui/mouse.js';
+import { migrateLegacyDirs } from './paths.js';
+
+// The source, npm package and standalone bundles place the CLI at different depths.
+function packageInfo(): { version: string; standalone?: boolean } {
+  let dir = import.meta.dirname;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+      if (pkg.name === 'batreader') return pkg;
+    } catch { /* keep walking */ }
+    dir = path.dirname(dir);
+  }
+  return { version: '0.0.0' };
+}
+const { version, standalone } = packageInfo();
 
 const program = new Command();
 
 program
-  .name('bookfind')
-  .description('Find books on the web and your configured sources; verify real availability; read in the terminal.')
-  .version('0.2.0');
+  .name('batreader')
+  .description('A terminal book reader and library for books already on your disk.')
+  .version(version);
 
 program
-  .command('search', { isDefault: true })
-  .argument('[query...]', 'book title, `title by author`, or ISBN')
-  .addOption(new Option('-p, --profile <profile>', 'search depth').choices(['fast', 'balanced', 'exhaustive']))
-  .option('--json', 'machine-readable output (no TUI)')
-  .option('--llm', 'enable LLM re-rank for this run (requires configured key)')
-  .action(async (queryArgs: string[] | undefined, opts: { profile?: string; json?: boolean; llm?: boolean }) => {
-    const query = (queryArgs ?? []).join(' ').trim();
-    if (opts.json || !process.stdout.isTTY) {
-      if (!query) {
-        console.error(JSON.stringify({ error: 'query required for --json mode' }));
-        process.exit(2);
-      }
-      const res = await runSearch(query, { profile: opts.profile });
-      console.log(JSON.stringify(jsonPayload(res, opts), null, 2));
-      return;
+  .action(async () => {
+    await migrateLegacyDirs();
+    if (!process.stdout.isTTY) {
+      console.error(JSON.stringify({ error: 'the library needs a TTY' }));
+      process.exit(2);
     }
-    const bg = await detectBackgroundOsc();
-    setDetectedBackground(bg);
     const { render } = await import('ink');
     const React = (await import('react')).default;
     const { App } = await import('./app.js');
-    if (opts.llm) process.env.BOOKFIND_LLM = '1';
-    render(React.createElement(App, { query: query || undefined, profile: opts.profile as 'fast' | 'balanced' | 'exhaustive' | undefined }));
+    // mouse sequences must be decoded out of the input stream before Ink sees
+    // them — the router is inert until the reader enables capture (`m` toggle)
+    const mouse = mouseRouter();
+    const inst = render(React.createElement(App), {
+      stdin: mouse.stdin,
+      // Ink 8 manages the alternate screen itself (enter, full clears, exit
+      // restore) — a manual `?1049h` + `2J` from a component races Ink's first
+      // frame and can leave a blank screen until the next keypress repaints
+      alternateScreen: true,
+      // Moving the selection leaves the cover pixels in place.
+      incrementalRendering: true,
+    });
+    // the router holds a 'data' listener on real stdin — without destroy() the
+    // process never drains after the UI exits and the terminal hangs
+    void inst.waitUntilExit().then(() => mouse.destroy());
   });
 
 program
   .command('read')
-  .argument('<url>')
-  .option('--column <n>', 'reader column width', '78')
-  .description('open the built-in reader directly on a book URL')
-  .action(async (url: string) => {
+  .argument('<file>')
+  .description('open the built-in reader directly on a local book file')
+  .action(async (file: string) => {
+    if (/^https?:\/\//i.test(file)) {
+      console.error(JSON.stringify({ error: 'batreader opens local files only — download it, then `batreader read <file>` or `batreader import <file>`' }));
+      process.exit(2);
+    }
+    await migrateLegacyDirs();
     if (!process.stdout.isTTY) {
       console.error(JSON.stringify({ error: 'reader needs a TTY' }));
       process.exit(2);
@@ -61,14 +80,21 @@ program
     const React = (await import('react')).default;
     const { Reader } = await import('./ui/reader.js');
     try {
-      // resolve local paths so the library bookId matches imports (no duplicate entries)
-      const target = /^https?:\/\//i.test(url) ? url : path.resolve(url.replace(/^~/, os.homedir()));
+      // resolve ~ and relative paths so the library bookId matches imports
+      const target = path.resolve(file.replace(/^~/, os.homedir()));
       const open = await openForReading(sha1Hex(target), target);
-      render(React.createElement(Reader, {
+      // local files have no landing page to resolve a title from — the sidebar
+      // and bookmarks still deserve a real name, so fall back to the filename
+      if (!open.doc.meta.title) {
+        open.doc.meta.title = path.basename(target).replace(/\.[a-z0-9]{1,5}$/i, '').replace(/[-_]+/g, ' ').trim() || undefined;
+      }
+      const mouse = mouseRouter();
+      const inst = render(React.createElement(Reader, {
         doc: open.doc,
         fingerprint: open.fingerprint,
-        onExit: () => { /* ink handles teardown via exitOnCtrlC + our onExit */ },
-      }));
+        onExit: () => { void inst.unmount(); }, // q must actually leave the process
+      }), { stdin: mouse.stdin, alternateScreen: true, incrementalRendering: true });
+      void inst.waitUntilExit().then(() => mouse.destroy());
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       console.error(JSON.stringify({ error: 'read', detail: msg }));
@@ -77,25 +103,16 @@ program
   });
 
 program
-  .command('bench')
-  .option('--profile <profile>')
-  .option('--record')
-  .description('run the ranking benchmark (record/replay via bench/fixtures)')
-  .action(async (opts: { profile?: string; record?: boolean }) => {
-    const { runBench } = await import('../bench/run.js');
-    await runBench({ profile: opts.profile, record: opts.record ?? false, live: !opts.record });
-  });
-
-program
   .command('import')
   .argument('<paths...>', 'local book files (.txt .epub .pdf .html .md)')
   .description('copy local books into your library for offline reading')
   .action(async (paths: string[]) => {
+    await migrateLegacyDirs();
     const { importMany } = await import('./reader/import.js');
     const report = await importMany(paths);
     for (const ok of report.imported) console.log(`imported: ${ok.title} (${ok.path})`);
     for (const bad of report.failed) console.error(`failed: ${bad.path} — ${bad.reason}`);
-    console.log(`${report.imported.length} imported, ${report.failed.length} failed — open them from the library (bookfind)`);
+    console.log(`${report.imported.length} imported, ${report.failed.length} failed — open them from the library (batreader)`);
   });
 
 program
@@ -105,11 +122,12 @@ program
   .option('--json')
   .description('browse your saved vocabulary; --export writes portable JSON')
   .action(async (opts: { search?: string; export?: string; json?: boolean }) => {
+    await migrateLegacyDirs();
     const { loadVocabulary, searchVocabulary } = await import('./dict/notebook.js');
     const entries = opts.search ? await searchVocabulary(opts.search) : await loadVocabulary();
     if (opts.export) {
       const { writeFile } = await import('node:fs/promises');
-      await writeFile(opts.export, JSON.stringify({ format: 'bookfind-vocabulary/1', exportedAt: new Date().toISOString(), entries }, null, 2), 'utf8');
+      await writeFile(opts.export, JSON.stringify({ format: 'batreader-vocabulary/1', exportedAt: new Date().toISOString(), entries }, null, 2), 'utf8');
       console.log(`exported ${entries.length} entries → ${opts.export}`);
       return;
     }
@@ -117,7 +135,7 @@ program
       console.log(JSON.stringify(entries, null, 2));
       return;
     }
-    if (!entries.length) { console.log('vocabulary is empty — select words in the reader with w, then s'); return; }
+    if (!entries.length) { console.log('No saved words. In the reader, press w to select a word, then S to save it.'); return; }
     for (const e of entries) {
       console.log(`${e.word} (${e.lemma}${e.sensePos ? ` · ${e.sensePos}` : ''}) — ${e.definition.slice(0, 80)}${e.note ? `  [${e.note}]` : ''}`);
     }
@@ -126,59 +144,50 @@ program
 
 program
   .command('cache')
-  .description('cache maintenance (prune verification + content cache)')
+  .description('cache maintenance (drop saved copies of books no longer in the library)')
   .action(async () => {
-    await verifyCachePrune();
-    const { rm, readdir, stat } = await import('node:fs/promises');
+    await migrateLegacyDirs();
+    const { rm, readdir } = await import('node:fs/promises');
     const path = await import('node:path');
     const { cacheDir } = await import('./paths.js');
     const { loadLibrary } = await import('./reader/library.js');
-    // imported books (local-path provenance) keep their offline copy — the source file may be gone
     const lib = await loadLibrary();
-    const keep = new Set(Object.values(lib).filter((e) => !/^https?:\/\//i.test(e.url)).map((e) => e.bookId));
-    const contentDir = path.default.join(cacheDir(), 'content');
+    const keep = new Set(Object.keys(lib));
+    const contentDir = path.join(cacheDir(), 'content');
     try {
       const entries = await readdir(contentDir);
       let removed = 0;
       for (const entry of entries) {
         if (keep.has(entry)) continue;
-        await rm(path.default.join(contentDir, entry), { recursive: true, force: true });
+        await rm(path.join(contentDir, entry), { recursive: true, force: true });
         removed++;
       }
-      console.log(`pruned ${removed} cached item(s), kept ${keep.size} imported book(s)`);
+      console.log(`pruned ${removed} saved item(s), kept ${keep.size} library book(s)`);
     } catch {
       console.log('content cache empty');
     }
   });
 
+if (standalone) {
+  program.command('uninstall')
+    .description('remove batreader and keep your books, progress and vocabulary')
+    .action(async () => {
+      const { execFileSync, spawn } = await import('node:child_process');
+      const app = path.dirname(process.execPath);
+      if (process.platform === 'win32') {
+        // Let Windows remove the runtime after this process exits.
+        const uninstaller = spawn(path.join(app, '..', 'Uninstall.exe'), [], { detached: true, stdio: 'ignore' });
+        await new Promise<void>((resolve, reject) => {
+          uninstaller.once('spawn', resolve).once('error', reject);
+        });
+        uninstaller.unref();
+      } else {
+        execFileSync(process.execPath, [path.join(app, 'setup.mjs'), 'uninstall'], { stdio: 'inherit' });
+      }
+    });
+}
+
 program.parseAsync(process.argv).catch((e: unknown) => {
-  console.error(`bookfind: ${e instanceof Error ? e.message : String(e)}`);
+  console.error(`batreader: ${e instanceof Error ? e.message : String(e)}`);
   process.exit(1);
 });
-
-function jsonPayload(res: Awaited<ReturnType<typeof runSearch>>, opts: { llm?: boolean }): unknown {
-  return {
-    query: res.query,
-    stoppedBy: res.coverage.stoppedBy,
-    durationMs: res.coverage.durationMs,
-    providers: res.coverage.providers,
-    queriesExecuted: res.coverage.queriesExecuted,
-    pool: {
-      discovered: res.coverage.rawCandidates,
-      unique: res.uniqueCandidates,
-      verified: res.verifiedCount,
-      eligible: res.eligibleCount,
-      shown: res.ranked.filter((r) => r.eligible).length,
-    },
-    notes: notesForJson(res.coverage.notes),
-    results: res.ranked.filter((r) => r.eligible).map((r) => ({
-      title: r.title,
-      authors: r.authors,
-      url: r.frames[0]?.url,
-      source: [...new Set(r.frames.map((f) => f.source))],
-      availability: r.availability ? { status: r.availability.status, confidence: r.availability.confidence, formats: r.availability.formats, evidence: r.availability.evidence } : 'unverified',
-      scores: r.scores,
-      reasonCodes: r.reasonCodes,
-    })),
-  };
-}

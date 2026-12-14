@@ -17,7 +17,7 @@ import type { DictConfig } from '../src/config.js';
 
 let stateDir = '';
 let cacheD = '';
-const offline: DictConfig = { online: false, timeoutMs: 500, cacheTtlMs: 30 * 24 * 3600_000 };
+const offline: DictConfig = { online: false, farsi: false, timeoutMs: 500, cacheTtlMs: 30 * 24 * 3600_000 };
 
 test.before(async () => {
   stateDir = await mkdtemp(path.join(tmpdir(), 'bookfind-dict-state-'));
@@ -179,6 +179,40 @@ test('word cursor: direction-aware movement never sticks on decoration lines', a
   assert.equal(wordsOfLine(reflowed[same.line] ?? '')[same.word]!.text, 'START');
 });
 
+test('word anchor: identity survives a re-wrap that splits a compound token', async () => {
+  // regression: the wrapper can break 'e-mail' at the hyphen into 'e-' +
+  // 'mail' in a narrower column, so a whole-section LOOKUPABLE-ordinal drifts
+  // by every split fragment before the word — textbook PDFs (narrow columns,
+  // hyphens, slashes) re-anchored clicks to a DIFFERENT word than the one
+  // clicked, while the panel kept the right word. The anchor must count
+  // occurrences of the token's clean text WITHIN its paragraph instead.
+  const { layoutSection } = await import('../src/reader/layout.js');
+  const { wordsOfLine } = await import('../src/dict/words.js');
+  const { anchorAt, resolveAnchor, ordinalOf, cursorAtOrdinal } = await import('../src/ui/word-lookup.js');
+  const section = { stableId: 'split', kind: 'implicit' as const, blocks: ['word word the e-mail client arrived with dark water news over the sea.'] };
+  const wide = layoutSection(section, 65); // e-mail whole
+  const narrow = layoutSection(section, 16); // line break lands inside 'e-mail'
+  const splitLine = narrow.findIndex((l, i) => l.endsWith('e-') && (narrow[i + 1] ?? '').startsWith('mail'));
+  assert.ok(splitLine >= 0, `the narrow layout must split 'e-mail': ${JSON.stringify(narrow)}`);
+  const wl = wordsOfLine(wide[0]!);
+  const cursor = { line: 0, word: wl.findIndex((x) => x.text === 'client') };
+  assert.ok(cursor.word > 0, 'client must be a laid-out word on the wide first line');
+  const anchor = anchorAt(wide, cursor);
+  assert.ok(anchor, 'a clean word token yields an anchor');
+  // NEW: the anchor resolves to the SAME WORD at every width…
+  for (const w of [16, 24, 31, 39, 50, 65]) {
+    const lines = layoutSection(section, w);
+    const re = resolveAnchor(lines, anchor!);
+    assert.ok(re, `anchor resolves at width ${w}`);
+    assert.equal(wordsOfLine(lines[re!.line] ?? '')[re!.word]!.text, 'client', `width ${w}`);
+  }
+  // …while the old whole-section ordinal lands on a DIFFERENT word after the
+  // split (this is what made the highlight miss the clicked word)
+  const stale = cursorAtOrdinal(narrow, ordinalOf(wide, cursor));
+  assert.notEqual(wordsOfLine(narrow[stale.line] ?? '')[stale.word]!.text, 'client',
+    'the raw ordinal must NOT resolve to client after the split (the bug this test pins)');
+});
+
 test('local import: copy → library → offline open, survives cache wipe via path fallback', async () => {
   const { importLocalBook } = await import('../src/reader/import.js');
   const { rm, mkdtemp: mkd2, writeFile: wf, mkdir: mkd3 } = await import('node:fs/promises');
@@ -218,3 +252,193 @@ test('local import: copy → library → offline open, survives cache wipe via p
   await mkd3('/tmp', { recursive: true }); // keep tmpdir import referenced
 });
 
+/* ---- Persian translations (abadis) ---- */
+
+test('parseAbadis: extracts the معنی row and معانی دیگر from the real page shape', async () => {
+  const { parseAbadis } = await import('../src/dict/farsi.js');
+  const html = `<div id='boxWrd' class='boxLtr'><div><h1>whale</h1></div><div><div id='pho'>/ˈweɪl/</div></div></div><hr /><b>معنی</b>: نهنگ، بال، بالن، وال، قیطس، نهنگ صید کردن<hr /><b>معانی دیگر</b>: وال شکار کردن، نهنگ گرفتن، (جانور شناسی) نهنگ، عظیم الجثه<div id='meanTools'><a class='linkWt'>دنبال کنید</a></div>`;
+  const t = parseAbadis(html);
+  assert.ok(t);
+  assert.equal(t.text, 'نهنگ، بال، بالن، وال، قیطس، نهنگ صید کردن');
+  assert.equal(t.others, 'وال شکار کردن، نهنگ گرفتن، (جانور شناسی) نهنگ، عظیم الجثه');
+});
+
+test('parseAbadis: strips inner tags, decodes entities, keeps ZWNJ', async () => {
+  const { parseAbadis } = await import('../src/dict/farsi.js');
+  const html = `<b>معنی</b>: <i>می‌شود</i> &amp; روشن، <span class='x'>نمونه&nbsp;زده</span>`;
+  const t = parseAbadis(html);
+  assert.ok(t);
+  assert.equal(t.text, 'می‌شود & روشن، نمونه زده');
+});
+
+test('parseAbadis: no meaning row → null', async () => {
+  const { parseAbadis } = await import('../src/dict/farsi.js');
+  assert.equal(parseAbadis('<html><body>nothing here</body></html>'), null);
+  assert.equal(parseAbadis(''), null);
+});
+
+test('fetchFarsi: seeded cache is served without any network round trip', async () => {
+  const { fetchFarsi, faCachePath } = await import('../src/dict/farsi.js');
+  const { writeFile, mkdir } = await import('node:fs/promises');
+  const cfg = { ...offline, farsi: true };
+  // seed a HIT record whose text no live fetch could return
+  const file = faCachePath('seafaseed');
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify({ t: { text: 'SEAFA-SEEDED' }, savedAt: Date.now() }));
+  const t = await fetchFarsi('SeaFaSeed', cfg);
+  assert.ok(t);
+  assert.equal(t.text, 'SEAFA-SEEDED');
+  // fresh miss marker → null without re-fetching
+  const miss = faCachePath('zzqqxx');
+  await mkdir(path.dirname(miss), { recursive: true });
+  await writeFile(miss, JSON.stringify({ t: null, savedAt: Date.now() }));
+  assert.equal(await fetchFarsi('zzqqxx', cfg), null);
+});
+
+test('parseWiktionaryDefinition: tags stripped, empty entries skipped, capped at 12 senses', async () => {
+  const { parseWiktionaryDefinition } = await import('../src/dict/online.js');
+  const senses = parseWiktionaryDefinition({
+    en: [
+      {
+        partOfSpeech: 'Noun',
+        definitions: [
+          { definition: '' },
+          { definition: 'Any large <a rel="mw:WikiLink" href="/wiki/cetacean">cetacean</a>, usually &amp; often' },
+          { definition: '<i>A surprise:</i> &quot;something big&quot;' },
+        ],
+      },
+      { partOfSpeech: 'Verb', definitions: [{ definition: 'to hunt <b>whales</b>' }] },
+    ],
+  });
+  assert.ok(senses);
+  assert.equal(senses.sources[0], 'en.wiktionary.org');
+  assert.deepEqual(senses.senses.map((s) => s.definition), [
+    'Any large cetacean, usually & often',
+    'A surprise: "something big"',
+    'to hunt whales',
+  ]);
+  assert.deepEqual(senses.senses.map((s) => s.pos), ['noun', 'noun', 'verb']);
+  // nothing usable → null (drives the not_found semantics)
+  assert.equal(parseWiktionaryDefinition({ en: [{ definitions: [{ definition: '' }] }] }), null);
+  assert.equal(parseWiktionaryDefinition({}), null);
+  assert.equal(parseWiktionaryDefinition({ en: [] }), null);
+});
+
+test('parseDatamuse: pos letter mapped, exact spelling preferred over homographs', async () => {
+  const { parseDatamuse } = await import('../src/dict/online.js');
+  const out = parseDatamuse([
+    { word: 'Whale', defs: [] },
+    { word: 'whale', defs: ['n\tAny one of numerous large marine mammals', 'v\tto hunt for whale'] },
+  ], 'whale');
+  assert.ok(out);
+  assert.equal(out.sources[0], 'api.datamuse.com');
+  assert.deepEqual(out.senses, [
+    { pos: 'noun', definition: 'Any one of numerous large marine mammals' },
+    { pos: 'verb', definition: 'to hunt for whale' },
+  ]);
+  assert.equal(parseDatamuse([], 'whale'), null);
+  assert.equal(parseDatamuse([{ word: 'whale', defs: ['n\t'] }], 'whale'), null);
+});
+
+test('online chain: falls through a dead first source to Wiktionary, and attribution follows', async () => {
+  const mod = await import('../src/dict/online.js');
+  const realFetch = globalThis.fetch;
+  const calls: string[] = [];
+  const fake = (url: string | URL): Promise<Response> => {
+    const u = String(url);
+    calls.push(u);
+    if (u.includes('dictionaryapi.dev')) {
+      return Promise.resolve(new Response('<!DOCTYPE html>Just a moment…', { status: 403 }));
+    }
+    if (u.includes('en.wiktionary.org')) {
+      const body = JSON.stringify({ en: [{ partOfSpeech: 'Noun', definitions: [{ definition: 'a very large <b>marine mammal</b>.' }] }] });
+      return Promise.resolve(new Response(body, { status: 200 }));
+    }
+    return Promise.resolve(new Response('should not be called', { status: 500 }));
+  };
+  globalThis.fetch = fake as unknown as typeof fetch;
+  try {
+    const res = await mod.fetchOnline('whale', 6000);
+    assert.equal(res.kind, 'found');
+    if (res.kind === 'found') {
+      assert.equal(res.entry.senses[0]!.definition, 'a very large marine mammal.');
+      assert.deepEqual(res.entry.senses[0]!.pos, 'noun');
+      assert.deepEqual(res.entry.sources, ['en.wiktionary.org']);
+      assert.equal(res.entry.headword, 'whale');
+    }
+    assert.ok(!calls.some((c) => c.includes('datamuse')), 'a found result stops the chain before later sources');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('online chain: genuine not-found from the first source still tries fallbacks; only all-negative is not_found', async () => {
+  const mod = await import('../src/dict/online.js');
+  const realFetch = globalThis.fetch;
+  let wiktionaryTried = false;
+  const fake = (url: string | URL): Promise<Response> => {
+    const u = String(url);
+    if (u.includes('dictionaryapi.dev')) return Promise.resolve(new Response('not found', { status: 404 }));
+    if (u.includes('en.wiktionary.org')) {
+      wiktionaryTried = true;
+      const body = JSON.stringify({ en: [{ partOfSpeech: 'noun', definitions: [{ definition: 'wiktionary knows it' }] }] });
+      return Promise.resolve(new Response(body, { status: 200 }));
+    }
+    return Promise.resolve(new Response('[]', { status: 200 }));
+  };
+  globalThis.fetch = fake as unknown as typeof fetch;
+  try {
+    const res = await mod.fetchOnline('qqzzxx', 6000);
+    assert.ok(wiktionaryTried, 'a 404 from source 1 must not suppress the fallbacks');
+    assert.equal(res.kind, 'found');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('online chain: every source down → unreachable (retryable), empty payloads → not_found', async () => {
+  const mod = await import('../src/dict/online.js');
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (() => Promise.reject(new Error('dns'))) as unknown as typeof fetch;
+    assert.equal((await mod.fetchOnline('whale', 6000)).kind, 'unreachable');
+    globalThis.fetch = ((): Promise<Response> => Promise.resolve(new Response('[]', { status: 200 }))) as unknown as typeof fetch;
+    assert.equal((await mod.fetchOnline('whale', 6000)).kind, 'not_found');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('online chain: bot wall + agreeing negatives → not_found; bot wall beside a single negative → retryable', async () => {
+  const mod = await import('../src/dict/online.js');
+  const realFetch = globalThis.fetch;
+  const walled = ((): Promise<Response> => Promise.resolve(new Response('Just a moment…', { status: 403 }))) as unknown as typeof fetch;
+  const negative = (body: string): ((u: string | URL) => Promise<Response>) =>
+    ((u: string | URL): Promise<Response> => {
+      const s = String(u);
+      if (s.includes('dictionaryapi.dev')) return Promise.resolve(new Response(body, { status: 403 }));
+      if (s.includes('en.wiktionary.org')) return Promise.resolve(new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404 }));
+      return Promise.resolve(new Response('[]', { status: 200 })); // datamuse
+    }) as unknown as typeof fetch;
+  try {
+    // wiktionary 404 + datamuse [] agree the word is unknown despite the wall
+    globalThis.fetch = negative('wall');
+    assert.equal((await mod.fetchOnline('qqzzxxbr', 6000)).kind, 'not_found');
+    // dictapi walled, wiktionary DIES (network), datamuse negative alone → retryable
+    globalThis.fetch = ((): Promise<Response> => {
+      const s = '';
+      return Promise.resolve(new Response('x', { status: 500 }));
+    }) as unknown as typeof fetch;
+    const mixed = (u: string | URL): Promise<Response> => {
+      const s2 = String(u);
+      if (s2.includes('dictionaryapi.dev')) return Promise.resolve(new Response('Just a moment…', { status: 403 }));
+      if (s2.includes('en.wiktionary.org')) return Promise.reject(new Error('net down'));
+      return Promise.resolve(new Response('[]', { status: 200 }));
+    };
+    globalThis.fetch = mixed as unknown as typeof fetch;
+    assert.equal((await mod.fetchOnline('zzqqbr', 6000)).kind, 'unreachable');
+    void walled;
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

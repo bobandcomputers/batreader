@@ -98,8 +98,13 @@ export async function readEpubSection(zip: JSZip, href: string): Promise<string>
 
 export function stripXhtml(doc: string): string {
   return doc
+    .replace(/\r\n?/g, '\n')
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, '')
     .replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<h(\d)[^>]*>\s*([^<]{1,200})\s*<\/h\1>/gi, (_m, lvl, t) => `\n\n## ${t.trim()}\n\n`)
+    .replace(/<h(\d)\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, _level, text: string) => {
+      const heading = text.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+      return heading ? `\n\n## ${heading}\n\n` : '';
+    })
     .replace(/<\/(p|div|li|h\d)>/gi, '\n\n')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]+>/g, '')
@@ -135,4 +140,3 @@ function joinZipPath(base: string, rel: string): string {
   return parts.join('/');
 }
 function countWords(s: string): number { return s.split(/\s+/).filter(Boolean).length; }
-

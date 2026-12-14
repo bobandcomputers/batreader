@@ -58,7 +58,7 @@ export async function ocrPdf(
     } catch { /* cache write is best-effort */ }
   }
 
-  const dir = await mkdtemp(path.join(tmpdir(), 'bookfind-ocr-'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'batreader-ocr-'));
   try {
     const inPath = path.join(dir, 'in.pdf');
     const outPath = path.join(dir, 'out.pdf');

@@ -5,8 +5,10 @@
  */
 
 import type { DocSection } from './doc-model.js';
+import { visualWidth } from '../util/text.js';
 
-const layoutCache = new Map<string, string[]>();
+// Section IDs such as s:0:p1 are only unique inside their own book.
+const layoutCache = new Map<DocSection, { width: number; lines: string[] }>();
 const WORD_SEG = new Intl.Segmenter('und', { granularity: 'word' });
 const GRAPHEME_SEG = new Intl.Segmenter('und', { granularity: 'grapheme' });
 
@@ -18,16 +20,18 @@ function blocksOf(section: DocSection): string[] {
 }
 
 export function layoutSection(section: DocSection, width: number): string[] {
-  // stableId anchors the cache; sections without one (rare) fall back to a
-  // content probe so two id-less sections can never collide
-  const idKey = section.stableId ?? `raw:${section.blocks.map((b) => b.slice(0, 24)).join('§').slice(0, 120)}`;
-  const cacheKey = `${idKey}|${width}`;
-  const hit = layoutCache.get(cacheKey);
-  if (hit) return hit;
+  const hit = layoutCache.get(section);
+  if (hit?.width === width) return hit.lines;
 
   const out: string[] = [];
   for (const block of blocksOf(section)) {
-    if (block.startsWith('## ')) { out.push('## ' + block.slice(3)); out.push(''); continue; }
+    if (block.startsWith('## ')) {
+      for (const part of block.slice(3).split('\n')) {
+        for (const line of wrapParagraph(part, width)) out.push('## ' + line);
+      }
+      out.push('');
+      continue;
+    }
     for (const para of block.split(/\n\n+/)) {
       const wrapped = wrapParagraph(para, width);
       out.push(...wrapped, '');
@@ -35,7 +39,7 @@ export function layoutSection(section: DocSection, width: number): string[] {
   }
   // small bounded cache; width changes are reflow-next-frame anyway
   if (layoutCache.size > 128) layoutCache.clear();
-  layoutCache.set(cacheKey, out);
+  layoutCache.set(section, { width, lines: out });
   return out;
 }
 
@@ -50,43 +54,39 @@ function wrapParagraph(text: string, width: number): string[] {
   // flowing paragraph so display wrapping happens at the reader's own width
   text = text.replace(/[ \t]*\n[ \t]*/g, ' ').trim();
   if (!text) return [''];
-  const words = [...WORD_SEG.segment(text)].map((s) => s.segment);
   const lines: string[] = [];
   let line = '';
-  let lineLn = 0;
-  for (const w of words) {
-    if (!line && w.trim() === '') continue;   // no leading spaces per line
-    const wLen = visualLen(w);
-    if (lineLn === 0 && wLen > width) {
-      // very long word (URL/CJK run): hard-break
-      let remaining = w;
-      while (visualLen(remaining) > width) {
-        let take = 0, n = 0;
-        for (const s of [...GRAPHEME_SEG.segment(remaining)]) {
-          if (++n > width) break;
-          take += s.segment.length;
-        }
-        lines.push(remaining.slice(0, take));
-        remaining = remaining.slice(take);
-      }
-      if (remaining) line = remaining, lineLn = visualLen(remaining);
-      continue;
+  let used = 0;
+  const append = (part: string, size: number): void => {
+    if (line && used + size > width) {
+      lines.push(line.trimEnd());
+      line = '';
+      used = 0;
     }
-    if (lineLn + visualLen(w) > width && line) {
-      lines.push(line.replace(/\s+$/, ''));
-      line = w.trimStart();
-      lineLn = visualLen(line);
-    } else {
-      line += w;
-      lineLn = visualLen(line);
+    if (!line && !part.trim()) return;
+    line += part;
+    used += size;
+  };
+  const flush = (token: string): void => {
+    const size = visualWidth(token);
+    if (size <= width) append(token, size);
+    else {
+      // A long token may follow a partial line. Each grapheme can take two cells.
+      for (const part of GRAPHEME_SEG.segment(token)) append(part.segment, visualWidth(part.segment));
     }
+  };
+  // Intl.Segmenter separates punctuation from words. Keep opening quotes with
+  // the next word and closing punctuation with the last, even at a line break.
+  let token = '';
+  for (const { segment } of WORD_SEG.segment(text)) {
+    const continues = /^[\p{Pe}\p{Pf}.,;:!?…、。，；：！？"'-]/u.test(segment) && token.trim();
+    if (token && !continues && !/^[\p{Ps}\p{Pi}"']+$/u.test(token)) {
+      flush(token);
+      token = '';
+    }
+    token += segment;
   }
-  if (line) lines.push(line.replace(/\s+$/, ''));
+  if (token) flush(token);
+  if (line) lines.push(line.trimEnd());
   return lines.length ? lines : [''];
-}
-
-function visualLen(s: string): number {
-  let n = 0;
-  for (const _ of GRAPHEME_SEG.segment(s)) n++;
-  return n;
 }

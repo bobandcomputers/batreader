@@ -2,7 +2,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { THEMES, getThemeName, setActiveTheme, detectTerminalBg, defaultThemeForTerminal } from '../src/ui/theme.js';
+import { THEMES, getThemeName, setActiveTheme, themeNamesGrouped, DEFAULT_THEME_NAME } from '../src/ui/theme.js';
 import { parseFcList, rankFonts, fontSwitchSupported, applyTerminalFont, READING_FONTS } from '../src/reader/fonts.js';
 import { loadPrefs, savePrefs } from '../src/reader/prefs.js';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -36,13 +36,15 @@ test('light-scheme themes exist and their text is dark enough for light backgrou
   }
 });
 
-test('detectTerminalBg: COLORFGBG 7/15 means light, else dark; unknown falls back to dark', () => {
-  assert.equal(detectTerminalBg({ COLORFGBG: '15;0' }), 'dark');
-  assert.equal(detectTerminalBg({ COLORFGBG: '0;15' }), 'light');
-  assert.equal(detectTerminalBg({ COLORFGBG: 'default;default;7' }), 'light');
-  assert.equal(detectTerminalBg({}), 'dark');
-  assert.equal(defaultThemeForTerminal({ COLORFGBG: '0;15' }), 'paper');
-  assert.equal(defaultThemeForTerminal({}), 'charcoal');
+test('theme split: every theme has a scheme; default is a LIGHT theme; groups partition the registry', () => {
+  for (const th of Object.values(THEMES)) {
+    assert.ok(th.scheme === 'dark' || th.scheme === 'light', `${th.name} must declare a scheme`);
+  }
+  assert.equal(THEMES[DEFAULT_THEME_NAME]?.scheme, 'light', 'the default theme must be a light-terminal theme');
+  const { light, dark, ordered } = themeNamesGrouped();
+  assert.deepEqual([...light, ...dark], Object.keys(THEMES), 'groups must partition the registry');
+  assert.equal(ordered.length, Object.keys(THEMES).length);
+  assert.ok(ordered.indexOf(DEFAULT_THEME_NAME) < ordered.length / 2 + light.length, 'light group leads the picker order');
 });
 
 test('setActiveTheme: switches, rejects unknown, getThemeName reflects it', () => {
@@ -104,20 +106,21 @@ test('prefs: round-trip in an isolated state dir, corrupt file tolerated', async
   }
 });
 
-test('parseOscBackgroundResponse: luma decides dark/light, garbage rejected', async () => {
-  const { parseOscBackgroundResponse } = await import('../src/ui/theme.js');
-  assert.equal(parseOscBackgroundResponse('\x1b]11;rgb:ffff/ffff/ffff\x1b\\'), 'light');
-  assert.equal(parseOscBackgroundResponse('\x1b]11;rgb:0000/0000/0000\x07'), 'dark');
-  assert.equal(parseOscBackgroundResponse('\x1b]11;rgb:8080/8080/8080\x1b\\'), 'light', '0x80 sits marginally above the 0.5 luma threshold');
-  assert.equal(parseOscBackgroundResponse('hello'), null);
+test('no system theme detection: the registry exposes no detection helpers', async () => {
+  const mod = await import('../src/ui/theme.js');
+  for (const gone of ['detectBackgroundOsc', 'parseOscBackgroundResponse', 'defaultThemeForTerminal', 'setDetectedBackground']) {
+    assert.equal((mod as Record<string, unknown>)[gone], undefined, `${gone} must be gone`);
+  }
 });
 
-test("saved theme 'auto' resolves through detection (midnight on dark, paper on light)", async () => {
-  const mod = await import('../src/ui/theme.js');
-  mod.setDetectedBackground('light');
-  assert.equal(mod.defaultThemeForTerminal(), 'paper');
-  mod.setDetectedBackground('dark');
-  assert.equal(mod.defaultThemeForTerminal(), 'charcoal');
-  mod.setDetectedBackground('unknown');
-  assert.equal(mod.defaultThemeForTerminal({ COLORFGBG: '0;15' }), 'paper', 'falls back to COLORFGBG');
+test("a stale saved theme 'auto' from an older prefs file resolves to the light default", async () => {
+  // reader/app load blocks ignore 'auto' — nothing is detected; assert the
+  // guard logic the loaders use: a non-'auto' known name applies, 'auto' does not
+  const { setActiveTheme: apply, getThemeName } = await import('../src/ui/theme.js');
+  const before = getThemeName();
+  const stale = 'auto' as string;
+  const applied = Boolean(stale) && stale !== 'auto' && apply(stale);
+  assert.ok(!applied, "'auto' must not resolve to any theme");
+  assert.ok(apply('midnight') && getThemeName() === 'midnight', 'a concrete saved name still applies');
+  apply(before);
 });

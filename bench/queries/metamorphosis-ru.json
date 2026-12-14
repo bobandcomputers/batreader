@@ -1,8 +1,0 @@
-{
-  "id": "metamorphosis-ru",
-  "query": "Превращение Кафка in russian",
-  "judged": [
-    { "match": "lib.ru", "level": 2 },
-    { "match": "az.lib.ru", "level": 2 }
-  ]
-}

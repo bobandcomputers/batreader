@@ -17,6 +17,7 @@ export interface DocSection {
   title?: string;
   blocks: string[];
   page?: number;              // pdf page anchor if available
+  pageEnd?: number;           // pdf: last page this section covers (chunks span pages)
 }
 
 export function stableIdFor(bookId: string, idx: number, hints?: string): string {

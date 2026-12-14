@@ -7,8 +7,10 @@ import { readFile, writeFile, rename, mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { stateDir, ensureDir, sweepStaleTmp } from '../paths.js';
 
-export interface ProgressLocation { sectionId?: string; sectionIdx: number; lineOff: number }
-export interface Bookmark { sectionId: string; sectionIdx: number; lineOff: number; label?: string; createdAt: number }
+export interface ProgressLocation { sectionId?: string; sectionIdx: number; lineOff: number; textWidth?: number }
+export interface Bookmark extends ProgressLocation { sectionId: string; label?: string; createdAt: number }
+/** Per-chapter reading progress: deepest line seen + the laid-out line count at that moment. */
+export interface SectionProgress { maxLine: number; lines: number }
 export interface ProgressRecord {
   bookId: string;
   format: string;
@@ -16,7 +18,14 @@ export interface ProgressRecord {
   location: ProgressLocation;
   bookmarks?: Bookmark[];
   prefs?: { columnWidth?: number; columnFrac?: number };
+  sections?: Record<string, SectionProgress>;
   updatedAt: number;
+}
+
+export function readingPercent(sections: number, index: number, line: number, lines: number): number {
+  if (!sections) return 0;
+  const fraction = lines > 0 ? Math.min(1, line / lines) : 0;
+  return Math.max(0, Math.min(100, Math.round(100 * (index + fraction) / sections)));
 }
 
 function file(): string { return path.join(stateDir(), 'progress.json'); }
@@ -24,6 +33,7 @@ function file(): string { return path.join(stateDir(), 'progress.json'); }
 let saveChain: Promise<void> = Promise.resolve();
 
 export async function loadProgress(bookId?: string): Promise<ProgressRecord | undefined> {
+  await saveChain;
   try {
     const data = JSON.parse(await readFile(file(), 'utf8')) as Record<string, ProgressRecord>;
     return bookId ? data[bookId] : undefined;
@@ -56,6 +66,8 @@ export function saveProgress(rec: ProgressRecord): void {
 }
 
 export async function loadAllProgress(): Promise<Record<string, ProgressRecord>> {
+  // The library remounts on the same keypress that queues the reader's final save.
+  await saveChain;
   try {
     return JSON.parse(await readFile(file(), 'utf8'));
   } catch {

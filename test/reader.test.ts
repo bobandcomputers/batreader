@@ -1,10 +1,14 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import JSZip from 'jszip';
 import { readEpubContent } from '../src/reader/formats/epub-reader.js';
-import { layoutSection } from '../src/reader/layout.js';
+import { layoutSection, wrapText } from '../src/reader/layout.js';
 import { openForReading } from '../src/reader/open.js';
 import { loadProgress } from '../src/reader/persistence.js';
+import { visualWidth } from '../src/util/text.js';
 
 function makeEpub(): Promise<Uint8Array> {
   const zip = new JSZip();
@@ -28,8 +32,36 @@ describe('reader core', () => {
     assert.equal(doc.sections.length, 2);
     assert.equal(doc.sections[0].kind, 'chapter');
     assert.equal(doc.sections[0].title, 'Chapter One');
+    assert.equal(doc.sections[0].blocks.some(block => block.includes('Chapter One')), false);
     assert.ok(doc.sections[0].blocks.join(' ').includes('Alpha'));
     assert.ok(doc.sections[1].blocks.join(' ').includes('Beta'));
+  });
+
+  test('EPUB keeps illustrated pages and shows a split chapter heading once, with its own contents label', async () => {
+    const zip = await JSZip.loadAsync(await makeEpub());
+    const head = '<head><title>Test Book</title><style>p { color: black; }</style></head>';
+    zip.file('OEBPS/nav.xhtml', `<nav epub:type="toc"><a href="chapter1.xhtml">Cover</a>
+      <a href="chapter2.xhtml">5 The Waves</a></nav>`);
+    zip.file('OEBPS/chapter1.xhtml', `<html>${head}<body><img alt="A lighthouse at dusk"/></body></html>`);
+    zip.file('OEBPS/chapter2.xhtml', `<html>${head}<body><h1><span>CHAPTER <b>5</b></span></h1>
+      <p>The <i>Waves</i></p><p>The boat arrived.</p><h2><span>Evening</span></h2></body></html>`);
+    const doc = await readEpubContent('split', await zip.generateAsync({ type: 'uint8array' }));
+    assert.deepEqual(doc.sections[0].blocks, ['A lighthouse at dusk']);
+    assert.deepEqual(doc.toc, [{ title: 'Cover', sectionIdx: 0 }, { title: '5 The Waves', sectionIdx: 1 }]);
+    assert.deepEqual(layoutSection(doc.sections[1], 40), ['## CHAPTER 5', '## The Waves', '', 'The boat arrived.', '', '## Evening', '']);
+  });
+
+  test('EPUB chapters follow a nested navigation file and exclude the print page list', async () => {
+    const zip = await JSZip.loadAsync(await makeEpub());
+    const opf = await zip.file('OEBPS/content.opf')!.async('string');
+    zip.file('OEBPS/content.opf', opf.replace('</manifest>',
+      '<item id="contents" href="front/map.xhtml" properties="nav" media-type="application/xhtml+xml"/></manifest>'));
+    zip.file('OEBPS/front/map.xhtml', `<nav epub:type="toc">
+      <a class="part" href="../chapter1.xhtml#top"><span>Land &amp; Sea</span></a>
+      <a href="../chapter2.xhtml">The Crossing</a></nav>
+      <nav epub:type="page-list"><a href="../chapter1.xhtml#p1">1</a></nav>`);
+    const doc = await readEpubContent('navigation', await zip.generateAsync({ type: 'uint8array' }));
+    assert.deepEqual(doc.toc, [{ sectionIdx: 0, title: 'Land & Sea' }, { sectionIdx: 1, title: 'The Crossing' }]);
   });
 
   test('layout wraps paragraphs to width; heading markers preserved', async () => {
@@ -54,14 +86,46 @@ describe('reader core', () => {
     assert.ok(out.doc.sections[0].blocks.join(' ').includes('Words words'));
   });
 
-  test('progress persists and restores', async () => {
+  test('a progress read waits for the just-queued save', async (ctx) => {
+    const state = await mkdtemp(path.join(tmpdir(), 'batreader-progress-'));
+    const prev = process.env.BATREADER_STATE;
+    process.env.BATREADER_STATE = state;
+    ctx.after(async () => {
+      if (prev === undefined) delete process.env.BATREADER_STATE;
+      else process.env.BATREADER_STATE = prev;
+      await rm(state, { recursive: true, force: true });
+    });
     const { saveProgress } = await import('../src/reader/persistence.js');
     saveProgress({ bookId: 't-progress', format: 'txt', fingerprint: 'fp1', location: { sectionId: 's:0', sectionIdx: 2, lineOff: 5 }, updatedAt: Date.now() });
-    await new Promise<void>((r) => setTimeout(r, 60)); // saveChain flush
     const rec = await loadProgress('t-progress');
     assert.equal(rec?.location.sectionIdx, 2);
     assert.equal(rec?.location.lineOff, 5);
   });
+});
+
+test('opening another book at the same width cannot reuse the previous book’s page', () => {
+  const page = { stableId: 's:0:p1', kind: 'implicit' as const };
+  const first = { ...page, blocks: ['First book'] };
+  const second = { ...page, blocks: ['Second book'] };
+  assert.equal(layoutSection(first, 48)[0], 'First book');
+  assert.equal(layoutSection(second, 48)[0], 'Second book');
+});
+
+test('long headings and unbroken words stay inside a narrow reading frame', () => {
+  const title = 'A walk around the world 世界旅行';
+  const body = `See ${'ａｂｃ'.repeat(7)}`;
+  const lines = layoutSection({ stableId: 'title', title, blocks: [body], kind: 'chapter' }, 15);
+  const headings = lines.filter(line => line.startsWith('## ')).map(line => line.slice(3));
+  assert.equal(headings.join('').replace(/ /g, ''), title.replace(/ /g, ''));
+  assert.ok(lines.every(line => visualWidth(line.replace(/^## /, '')) <= 15));
+  assert.equal(lines.filter(line => !line.startsWith('## ')).join('').replace(/ /g, ''), body.replace(/ /g, ''));
+});
+
+test('line breaks keep quotes, brackets and sentence endings with their words', () => {
+  assert.deepEqual(wrapText('Water sparkled along the coast at noon.', 38), ['Water sparkled along the coast at', 'noon.']);
+  assert.deepEqual(wrapText('She said “yes!”', 10), ['She said', '“yes!”']);
+  assert.deepEqual(wrapText('At (sea).', 7), ['At', '(sea).']);
+  assert.deepEqual(wrapText('Look 世界。', 9), ['Look', '世界。']);
 });
 
 test('layout: hard-wrapped source lines (OCR/Gutenberg) join into flowing paragraphs', async () => {
@@ -76,4 +140,3 @@ test('layout: hard-wrapped source lines (OCR/Gutenberg) join into flowing paragr
   assert.ok(joined.includes('maintained a continual'), 'wrapped lines must join across source breaks');
   assert.ok(lines.every((l) => l.length <= 44), 'still wraps to width');
 });
-
