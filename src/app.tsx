@@ -11,7 +11,7 @@ import { truncVisual } from './util/text.js';
 import { oneLine } from './ui/shelf.js';
 import { Spinner } from './ui/spinner.js';
 import { loadPrefs } from './reader/prefs.js';
-import { setActiveTheme, currentBg } from './ui/theme.js';
+import { setActiveTheme, getThemeName, currentBg } from './ui/theme.js';
 import { Reader } from './ui/reader.js';
 import { Library } from './ui/library.js';
 import { openForReading, type OpenResult } from './reader/open.js';
@@ -44,6 +44,12 @@ export function App(): React.ReactElement {
       // light default stays active
       if (prefs.theme && prefs.theme !== 'auto' && setActiveTheme(prefs.theme)) setUiTick((x) => x + 1);
     })();
+    const timer = setInterval(() => {
+      void loadPrefs().then(prefs => {
+        if (prefs.theme && prefs.theme !== getThemeName() && setActiveTheme(prefs.theme)) setUiTick(x => x + 1);
+      });
+    }, 2_000);
+    return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

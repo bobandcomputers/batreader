@@ -18,7 +18,7 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 Bob"
 
 !define MUI_WELCOMEPAGE_TITLE "Install batreader"
 !define MUI_WELCOMEPAGE_TEXT "Setup installs batreader for your account. If you already use batreader, close it before continuing.$\r$\n$\r$\nYour books, reading progress and vocabulary stay on this computer."
-!define MUI_FINISHPAGE_TEXT "Open batreader from Start or type batreader in a new terminal.$\r$\n$\r$\nTo remove batreader, open Settings, then Apps, then Installed apps."
+!define MUI_FINISHPAGE_TEXT "Open batreader or batreader Web from Start. You can also type batreader or batreader web in a new terminal.$\r$\n$\r$\nTo remove the app and keep your books, run batreader uninstall or use Settings > Apps."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -96,6 +96,7 @@ Section
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
   SetOutPath "$PROFILE"
   CreateShortcut "$SMPROGRAMS\batreader.lnk" "$INSTDIR\app\node.exe" '$\"$INSTDIR\app\cli\cli.js$\"'
+  CreateShortcut "$SMPROGRAMS\batreader Web.lnk" "$INSTDIR\app\node.exe" '$\"$INSTDIR\app\cli\cli.js$\" web'
   !insertmacro UpdatePath install
 SectionEnd
 
@@ -117,6 +118,7 @@ Section "Uninstall"
   FileClose $1
   !insertmacro UpdatePath uninstall
   Delete "$SMPROGRAMS\batreader.lnk"
+  Delete "$SMPROGRAMS\batreader Web.lnk"
   Delete "$INSTDIR\bin\batreader.cmd"
   RMDir "$INSTDIR\bin"
   RMDir /r "$INSTDIR\app"

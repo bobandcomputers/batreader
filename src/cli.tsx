@@ -32,7 +32,7 @@ const program = new Command();
 
 program
   .name('batreader')
-  .description('A terminal book reader and library for books already on your disk.')
+  .description('Read local books in the terminal or start the browser reader with batreader web.')
   .version(version);
 
 program
@@ -65,13 +65,24 @@ program
 program
   .command('read')
   .argument('<file>')
+  .option('--web', 'open this book in the local browser reader')
+  .option('--port <port>', 'listening port for --web (default: 4317)')
   .description('open the built-in reader directly on a local book file')
-  .action(async (file: string) => {
+  .action(async (file: string, opts: { web?: boolean; port?: string }) => {
+    if (opts.port !== undefined && !opts.web) throw new Error('Use --port with --web.');
     if (/^https?:\/\//i.test(file)) {
       console.error(JSON.stringify({ error: 'batreader opens local files only — download it, then `batreader read <file>` or `batreader import <file>`' }));
       process.exit(2);
     }
     await migrateLegacyDirs();
+    if (opts.web) {
+      const target = path.resolve(file.replace(/^~/, os.homedir()));
+      const bookId = sha1Hex(target);
+      await openForReading(bookId, target);
+      const { runWebReader } = await import('./web/run.js');
+      await runWebReader({ bookId, port: opts.port === undefined ? undefined : Number(opts.port) });
+      return;
+    }
     if (!process.stdout.isTTY) {
       console.error(JSON.stringify({ error: 'reader needs a TTY' }));
       process.exit(2);
@@ -100,6 +111,21 @@ program
       console.error(JSON.stringify({ error: 'read', detail: msg }));
       process.exit(1);
     }
+  });
+
+program
+  .command('web')
+  .description('open the browser reader; optionally share it with paired local devices')
+  .option('--lan', 'allow paired devices over HTTPS (requires --cert and --key)')
+  .option('--lan-http', 'allow paired devices over plain HTTP on a trusted local network')
+  .option('--port <port>', 'listening port', '4317')
+  .option('--cert <file>', 'HTTPS certificate PEM, trusted by your devices')
+  .option('--key <file>', 'HTTPS private key PEM')
+  .option('--no-open', 'print the address without opening a browser')
+  .action(async (opts: { lan?: boolean; lanHttp?: boolean; port: string; cert?: string; key?: string; open?: boolean }) => {
+    await migrateLegacyDirs();
+    const { runWebReader } = await import('./web/run.js');
+    await runWebReader({ ...opts, port: Number(opts.port) });
   });
 
 program

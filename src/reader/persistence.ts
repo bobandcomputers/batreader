@@ -1,25 +1,30 @@
-/**
- * Reading progress persistence — atomic JSON in XDG state dir.
- * Corrupt file quarantined, never fatal; changed fingerprint → nearest reliable resume.
- */
-
-import { readFile, writeFile, rename, mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { stateDir, ensureDir, sweepStaleTmp } from '../paths.js';
+import { stateDir } from '../paths.js';
+import { readState, updateState } from './state-file.js';
 
-export interface ProgressLocation { sectionId?: string; sectionIdx: number; lineOff: number; textWidth?: number }
+export interface TextAnchor { block: number; offset: number }
+export interface ProgressLocation { sectionId?: string; sectionIdx: number; lineOff: number; textWidth?: number; anchor?: TextAnchor }
 export interface Bookmark extends ProgressLocation { sectionId: string; label?: string; createdAt: number }
-/** Per-chapter reading progress: deepest line seen + the laid-out line count at that moment. */
 export interface SectionProgress { maxLine: number; lines: number }
 export interface ProgressRecord {
   bookId: string;
   format: string;
   fingerprint: string;
   location: ProgressLocation;
+  percent?: number;
+  minutesLeft?: number;
   bookmarks?: Bookmark[];
   prefs?: { columnWidth?: number; columnFrac?: number };
   sections?: Record<string, SectionProgress>;
   updatedAt: number;
+  revision?: number;
+  writer?: string;
+}
+
+export class ProgressConflict extends Error {
+  constructor(public current: ProgressRecord | undefined) {
+    super('This book has newer progress from another reading session.');
+  }
 }
 
 export function readingPercent(sections: number, index: number, line: number, lines: number): number {
@@ -29,66 +34,37 @@ export function readingPercent(sections: number, index: number, line: number, li
 }
 
 function file(): string { return path.join(stateDir(), 'progress.json'); }
-
-let saveChain: Promise<void> = Promise.resolve();
+let saveChain: Promise<unknown> = Promise.resolve();
 
 export async function loadProgress(bookId?: string): Promise<ProgressRecord | undefined> {
-  await saveChain;
-  try {
-    const data = JSON.parse(await readFile(file(), 'utf8')) as Record<string, ProgressRecord>;
-    return bookId ? data[bookId] : undefined;
-  } catch (e) {
-    // corrupt → quarantine and start fresh
-    try {
-      const s = await stat(file());
-      if (s.isFile()) {
-        const bak = `${file()}.bak-${Date.now()}`;
-        await rename(file(), bak);
-      }
-    } catch { /* nothing to quarantine */ }
-    return undefined;
-  }
+  const all = await loadAllProgress();
+  return bookId ? all[bookId] : undefined;
 }
 
-export function saveProgress(rec: ProgressRecord): void {
-  saveChain = saveChain.then(async () => {
-    await ensureDir(stateDir());
-    await sweepStaleTmp(stateDir());
-    let all: Record<string, ProgressRecord> = {};
-    try {
-      all = JSON.parse(await readFile(file(), 'utf8'));
-    } catch { /* fresh */ }
-    all[rec.bookId] = rec;
-    const tmp = path.join(stateDir(), `.progress.tmp-${process.pid}-${Date.now()}`);
-    await writeFile(tmp, JSON.stringify(all), 'utf8');
-    await rename(tmp, file());
-  }).catch(() => undefined);
-}
-
-export async function loadAllProgress(): Promise<Record<string, ProgressRecord>> {
-  // The library remounts on the same keypress that queues the reader's final save.
-  await saveChain;
-  try {
-    return JSON.parse(await readFile(file(), 'utf8'));
-  } catch {
-    return {};
-  }
-}
-
-export function deleteProgress(bookId: string): Promise<void> {
-  const run = saveChain.then(async () => {
-    let all: Record<string, ProgressRecord> = {};
-    try {
-      all = JSON.parse(await readFile(file(), 'utf8'));
-    } catch { return; }
-    if (!(bookId in all)) return;
-    delete all[bookId];
-    const tmp = path.join(stateDir(), `.progress.tmp-${process.pid}-${Date.now()}`);
-    await writeFile(tmp, JSON.stringify(all), 'utf8');
-    await rename(tmp, file());
-  }).catch(() => undefined);
-  saveChain = run;
+// Callers that edit a record use its revision as a compare-and-swap token.
+// A stale phone tab or idle terminal can never silently rewind another session.
+export function saveProgress(rec: ProgressRecord, expectedRevision?: number): Promise<ProgressRecord> {
+  const target = file();
+  const run = saveChain.then(() => updateState<Record<string, ProgressRecord>, ProgressRecord>(target, {}, all => {
+    const current = all[rec.bookId];
+    if (expectedRevision !== undefined && (current?.revision ?? 0) !== expectedRevision) throw new ProgressConflict(current);
+    const saved = { ...current, ...rec, revision: (current?.revision ?? 0) + 1, updatedAt: Date.now() };
+    all[rec.bookId] = saved;
+    return saved;
+  }));
+  saveChain = run.catch(() => undefined);
   return run;
 }
 
-void mkdir;
+export async function loadAllProgress(): Promise<Record<string, ProgressRecord>> {
+  await saveChain;
+  const all = await readState<Record<string, ProgressRecord>>(file(), {});
+  return all && typeof all === 'object' && !Array.isArray(all) ? all : {};
+}
+
+export function deleteProgress(bookId: string): Promise<void> {
+  const target = file();
+  const run = saveChain.then(() => updateState<Record<string, ProgressRecord>, void>(target, {}, all => { delete all[bookId]; }));
+  saveChain = run.catch(() => undefined);
+  return run;
+}

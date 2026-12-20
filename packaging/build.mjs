@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { build } from 'esbuild';
@@ -78,6 +78,10 @@ async function bundle() {
     copyFileSync(src, path.join(app, src));
   }
   writeFileSync(path.join(app, 'package.json'), JSON.stringify({ name, version, type: 'module', standalone: true }));
+  cpSync('dist/src/web/public', path.join(app, 'web/public'), { recursive: true });
+  mkdirSync(path.join(app, 'docs'), { recursive: true });
+  copyFileSync('docs/installation.md', path.join(app, 'docs/installation.md'));
+  copyFileSync('docs/browser-reader.md', path.join(app, 'docs/browser-reader.md'));
   copyFileSync('LICENSE', path.join(app, 'LICENSE'));
   notices();
   const found = execFileSync(process.execPath, [path.join(app, 'cli/cli.js'), '--version'], { encoding: 'utf8' });

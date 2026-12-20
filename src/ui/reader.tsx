@@ -7,6 +7,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput, useIsScreenReaderEnabled, useWindowSize, type Key } from 'ink';
 import { stripVTControlCharacters } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import sliceAnsi from 'slice-ansi';
 import { tail, truncVisual, visualWidth } from '../util/text.js';
 import type { ReaderDocument, DocSection } from '../reader/doc-model.js';
@@ -36,7 +37,9 @@ import { Sidebar, entryCovers, type SidebarEntry } from './sidebar.js';
 import { getMouseRouter, type MouseEvent } from './mouse.js';
 import { printableChunk } from './input-text.js';
 import { t } from './theme.js';
-import { loadProgress, saveProgress, readingPercent, type Bookmark, type ProgressLocation, type SectionProgress } from '../reader/persistence.js';
+import { loadProgress, saveProgress, readingPercent, ProgressConflict, type ProgressRecord, type Bookmark, type ProgressLocation, type SectionProgress } from '../reader/persistence.js';
+import { anchorForLine, lineForAnchor } from '../reader/position.js';
+import { readingStats } from '../reader/reading-stats.js';
 
 export interface ReaderProps {
   doc: ReaderDocument;
@@ -68,6 +71,12 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
   const [readLine, setLineOff] = useState(0);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [notice, setNotice] = useState('');
+  const [remoteProgress, setRemoteProgress] = useState<ProgressRecord | null>(null);
+  const revisionRef = useRef(0);
+  const progressReady = useRef(false);
+  const savingRef = useRef(false);
+  const savedSignature = useRef('');
+  const writerRef = useRef(`terminal-${randomUUID()}`);
   const [mode, setMode] = useState<Mode>('read');
   const [searchBuf, setSearchBuf] = useState('');
   const [query, setQuery] = useState('');
@@ -144,6 +153,8 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
       if (typeof prefs.mouse === 'boolean') setMouseOn(prefs.mouse);
       const rec = await loadProgress(sourceDoc.bookId);
       if (done) return;
+      revisionRef.current = rec?.revision ?? 0;
+      progressReady.current = true;
       if (rec) {
         setBookmarks(rec.bookmarks ?? []);
         setSectionProgress(rec.sections ?? {});
@@ -182,7 +193,21 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
   const autosaveRef = useRef<() => void>(() => {});
   autosaveRef.current = persistNow;
   useEffect(() => {
-    const timer = setInterval(() => autosaveRef.current(), 10_000);
+    const timer = setInterval(() => autosaveRef.current(), 2_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const refreshRef = useRef<() => Promise<void>>(async () => {});
+  refreshRef.current = async () => {
+    const prefs = await loadPrefs();
+    if (mode !== 'theme' && prefs.theme && prefs.theme !== getThemeName() && setActiveTheme(prefs.theme)) setThemeTick(x => x + 1);
+    if (typeof prefs.farsi === 'boolean') setFarsiOn(prefs.farsi);
+    if (!progressReady.current || savingRef.current) return;
+    const latest = await loadProgress(doc.bookId);
+    if (latest && (latest.revision ?? 0) > revisionRef.current && latest.writer !== writerRef.current) setRemoteProgress(latest);
+  };
+  useEffect(() => {
+    const timer = setInterval(() => { void refreshRef.current().catch(() => undefined); }, 2_000);
     return () => clearInterval(timer);
   }, []);
 
@@ -271,6 +296,24 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
   }
 
   useInput((input, key) => {
+    if (remoteProgress && (input === 'R' || input === 'K')) {
+      revisionRef.current = remoteProgress.revision ?? 0;
+      if (input === 'R') {
+        const idx = remoteProgress.location.sectionId
+          ? sections.findIndex(s => s.stableId === remoteProgress.location.sectionId)
+          : remoteProgress.location.sectionIdx;
+        if (sections[idx]) {
+          setSecIdx(idx);
+          setLineOff(savedLine(sections[idx], remoteProgress.location, textW));
+        }
+        setBookmarks(remoteProgress.bookmarks ?? []);
+        setSectionProgress(remoteProgress.sections ?? {});
+      }
+      savedSignature.current = '';
+      setRemoteProgress(null);
+      setNotice(input === 'R' ? 'Resumed the other session.' : 'Continuing at this position.');
+      return;
+    }
     const isReadScroll = mode === 'read' && (key.upArrow || key.downArrow || key.pageUp || key.pageDown || input === 'j' || input === 'k' || input === 'b' || input === ' ');
     if (!isReadScroll) stopSmoothScroll();
     if (mode === 'help') {
@@ -810,7 +853,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
     if (marked) { setNotice('Already bookmarked.'); return; }
     const excerpt = lines.slice(firstLine, firstLine + page).find(line => line.trim())?.replace(/^## /, '');
     const label = excerpt || sec.title || pageLabel || `Section ${secIdx + 1}`;
-    const bm: Bookmark = { sectionId: sec.stableId, sectionIdx: secIdx, lineOff, textWidth: textW, label: trunc(label, 90), createdAt: Date.now() };
+    const bm: Bookmark = { sectionId: sec.stableId, sectionIdx: secIdx, lineOff, textWidth: textW, anchor: anchorForLine(sec, sourceWidth, lineOff), label: trunc(label, 90), createdAt: Date.now() };
     const next = [bm, ...bookmarks].slice(0, 50);
     setBookmarks(next);
     persistNow(next);
@@ -818,10 +861,18 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
   }
 
   function persistNow(marks = bookmarks): void {
-    if (!sec) return;
-    saveProgress({ bookId: doc.bookId, format: doc.format, fingerprint,
-      location: { sectionId: sec.stableId, sectionIdx: secIdx, lineOff, textWidth: sourceWidth },
-      bookmarks: marks, prefs: { columnFrac: widthFrac }, sections: sectionProgress, updatedAt: Date.now() });
+    if (!sec || !progressReady.current || savingRef.current || remoteProgress) return;
+    const location = { sectionId: sec.stableId, sectionIdx: secIdx, lineOff, textWidth: sourceWidth, anchor: anchorForLine(sec, sourceWidth, lineOff) };
+    const signature = JSON.stringify([location, marks, widthFrac, sectionProgress]);
+    if (signature === savedSignature.current) return;
+    savingRef.current = true;
+    void saveProgress({ bookId: doc.bookId, format: doc.format, fingerprint, writer: writerRef.current,
+      location, ...readingStats(doc, location), bookmarks: marks, prefs: { columnFrac: widthFrac }, sections: sectionProgress, updatedAt: Date.now() }, revisionRef.current)
+      .then(saved => { revisionRef.current = saved.revision ?? 0; savedSignature.current = signature; })
+      .catch(error => {
+        if (error instanceof ProgressConflict && error.current) setRemoteProgress(error.current);
+        else setNotice('Progress could not be saved. Check that your state folder is writable.');
+      }).finally(() => { savingRef.current = false; });
   }
 
   function searchInput(input: string, key: Key): void {
@@ -1258,6 +1309,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
       const result = budget > 22 ? `   ${count}` : '';
       return t.label('Word  ') + t.text(tail(wordBuf, budget - 7 - result.length) + '▌') + t.secondary(result);
     }
+    if (remoteProgress) return t.warning(trunc('Another session has newer progress. R Resume it / K Keep this position', budget));
     if (notice) return t.dimItalic(trunc(oneLine(notice), budget));
     if (mode === 'rsvp' && rsvp) return t.accent(trunc(`${wpm} wpm  ·  ${rsvp.playing ? 'Playing' : 'Paused'}  ·  ${rsvp.i + 1}/${rsvp.tokens.length}`, budget));
     if (mode === 'word' && !panel) return t.secondary(trunc('Type the first letters of a word to select it.', budget));
@@ -1569,6 +1621,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
 }
 
 function savedLine(section: DocSection, location: ProgressLocation, width: number): number {
+  if (location.anchor) return lineForAnchor(section, width, location.anchor);
   const { textWidth, lineOff } = location;
   if (!textWidth || textWidth === width || !lineOff) return Math.max(0, lineOff);
   return reflowLine(layoutSection(section, textWidth), layoutSection(section, width), lineOff);

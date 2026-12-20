@@ -3,9 +3,9 @@
  * Kept separate from per-book reading progress on purpose.
  */
 
-import { readFile, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
-import { stateDir, ensureDir, sweepStaleTmp } from '../paths.js';
+import { stateDir } from '../paths.js';
+import { readState, updateState } from './state-file.js';
 
 export interface ReaderPrefs {
   theme?: string;
@@ -25,25 +25,14 @@ function file(): string {
 let saveChain: Promise<void> = Promise.resolve();
 
 export async function loadPrefs(): Promise<ReaderPrefs> {
-  try {
-    const data = JSON.parse(await readFile(file(), 'utf8')) as ReaderPrefs;
-    return data && typeof data === 'object' ? data : {};
-  } catch {
-    return {};
-  }
+  await saveChain;
+  const data = await readState<ReaderPrefs>(file(), {});
+  return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
 }
 
-export function savePrefs(prefs: ReaderPrefs): void {
-  saveChain = saveChain.then(async () => {
-    await ensureDir(stateDir());
-    await sweepStaleTmp(stateDir());
-    let all: ReaderPrefs = {};
-    try {
-      all = JSON.parse(await readFile(file(), 'utf8'));
-    } catch { /* fresh */ }
-    const merged = { ...all, ...prefs };
-    const tmp = path.join(stateDir(), `.prefs.tmp-${process.pid}-${Date.now()}`);
-    await writeFile(tmp, JSON.stringify(merged, null, 2), 'utf8');
-    await rename(tmp, file());
-  }).catch(() => undefined);
+export function savePrefs(prefs: ReaderPrefs): Promise<void> {
+  const target = file();
+  const run = saveChain.then(() => updateState<ReaderPrefs, void>(target, {}, all => { Object.assign(all, prefs); }));
+  saveChain = run.catch(() => undefined);
+  return run;
 }

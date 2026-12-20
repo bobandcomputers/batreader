@@ -10,6 +10,7 @@ const home = mkdtempSync(path.join(tmpdir(), 'Reader home '));
 const tools = path.join(home, 'system');
 const profile = path.join(home, mac ? '.zshrc' : '.bashrc');
 const launcher = path.join(home, mac ? 'Applications/batreader.command' : '.local/share/applications/batreader.desktop');
+const webLauncher = path.join(home, mac ? 'Applications/batreader Web.command' : '.local/share/applications/batreader-web.desktop');
 const root = path.join(home, '.local/lib/batreader');
 const state = path.join(home, '.local/state/batreader');
 const env = { HOME: home, PATH: tools, SHELL: mac ? '/bin/zsh' : '/bin/bash' };
@@ -30,6 +31,10 @@ try {
   assert.match(batreader('--help'), /uninstall/);
   if (mac) assert.equal(run(launcher, ['--version']), version);
   else assert.match(readFileSync(launcher, 'utf8'), /Terminal=true/);
+  if (mac) assert.match(run(webLauncher, ['--help']), /--no-open/);
+  else assert.match(readFileSync(webLauncher, 'utf8'), /^Exec=.*batreader" web$/m);
+  assert.ok(existsSync(path.join(root, 'docs/installation.md')));
+  console.log(run(path.join(root, 'node'), [path.resolve('packaging/test-web.mjs')]));
 
   const book = 'The Tides.txt';
   writeFileSync(path.join(home, book), 'We reached the shore at dusk.');
@@ -38,6 +43,8 @@ try {
   const [id] = Object.keys(JSON.parse(library));
   const copy = path.join(home, '.cache/batreader/content', id, 'raw.bin');
   const progress = path.join(state, 'progress.json');
+  const prefs = path.join(state, 'prefs.json');
+  writeFileSync(prefs, JSON.stringify({ theme: 'paper' }));
   writeFileSync(progress, JSON.stringify({ [id]: { location: { lineOff: 12 } } }));
   writeFileSync(path.join(state, 'vocabulary.json'), '[{"word":"tides"}]');
   appendFileSync(profile, '# later edit\n');
@@ -46,11 +53,12 @@ try {
   assert.equal(readFileSync(profile, 'utf8'), updated);
   assert.deepEqual(JSON.parse(batreader('vocab', '--json')), [{ word: 'tides' }]);
   console.log(batreader('uninstall'));
-  assert.ok(!existsSync(root) && !existsSync(launcher));
+  assert.ok(!existsSync(root) && !existsSync(launcher) && !existsSync(webLauncher));
   assert.equal(readFileSync(profile, 'utf8'), '# keep this line\n# later edit\n');
   assert.equal(readFileSync(path.join(state, 'library.json'), 'utf8'), library);
   assert.equal(readFileSync(copy, 'utf8'), readFileSync(path.join(home, book), 'utf8'));
   assert.equal(JSON.parse(readFileSync(progress))[id].location.lineOff, 12);
+  assert.equal(JSON.parse(readFileSync(prefs)).theme, 'paper');
   assert.equal(JSON.parse(readFileSync(path.join(state, 'vocabulary.json')))[0].word, 'tides');
   console.log(`${process.platform} ${process.arch} install, update and removal passed.`);
 } finally {

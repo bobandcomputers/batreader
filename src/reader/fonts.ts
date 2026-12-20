@@ -11,6 +11,7 @@ const run = promisify(execFile);
 
 export type FontTier = 'reading' | 'mono' | 'other';
 export interface RankedFont { name: string; tier: FontTier }
+export interface SystemFontFace { family: string; file: string; style: 'normal' | 'italic'; weight: number }
 
 /** Proven reading-grade monospace faces, best-first. Case-insensitive match. */
 export const READING_FONTS = [
@@ -58,6 +59,46 @@ export async function listSystemFonts(): Promise<RankedFont[] | null> {
   } catch {
     return null; // fontconfig absent or failing — picker says so, no guessing
   }
+}
+
+/** Browser-readable system font faces for the paired web reader. */
+export async function listSystemFontFaces(): Promise<SystemFontFace[] | null> {
+  try {
+    const { stdout } = await run('fc-list', ['--format', '%{family}\t%{file}\t%{style}\t%{weight}\n'], {
+      timeout: 10_000,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    const faces = new Map<string, SystemFontFace>();
+    for (const line of stdout.split('\n')) {
+      const [rawFamilies, file, rawStyle, rawWeight] = line.split('\t');
+      if (!rawFamilies || !file || !rawStyle) continue;
+      if (!/\.(?:ttf|otf|ttc|woff2?)$/i.test(file)) continue;
+      const style = /italic|oblique/i.test(rawStyle) ? 'italic' : 'normal';
+      const weight = cssFontWeight(rawStyle, Number(rawWeight));
+      for (const rawFamily of rawFamilies.split(',')) {
+        const family = rawFamily.trim();
+        if (!family) continue;
+        const key = `${family.toLocaleLowerCase()}\0${file}\0${style}\0${weight}`;
+        if (!faces.has(key)) faces.set(key, { family, file, style, weight });
+      }
+    }
+    return [...faces.values()];
+  } catch {
+    return null;
+  }
+}
+
+function cssFontWeight(style: string, fontconfigWeight: number): number {
+  const name = style.toLocaleLowerCase();
+  if (/extra.?black|ultra.?black|heavy|black/.test(name)) return 900;
+  if (/extra.?bold|ultra.?bold/.test(name)) return 800;
+  if (/semi.?bold|demi.?bold/.test(name)) return 600;
+  if (/\bbold\b/.test(name)) return 700;
+  if (/medium/.test(name)) return 500;
+  if (/extra.?light|ultra.?light/.test(name)) return 200;
+  if (/\blight\b/.test(name)) return 300;
+  if (Number.isFinite(fontconfigWeight) && fontconfigWeight >= 180) return 700;
+  return 400;
 }
 
 /** Terminals known to honor OSC 50 font switching. */

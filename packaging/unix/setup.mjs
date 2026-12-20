@@ -9,8 +9,8 @@ const root = path.join(home, '.local/lib/batreader');
 const command = path.join(root, 'bin/batreader');
 const receipt = path.join(root, 'install.json');
 const marker = 'batreader-standalone/1';
-const launcher = mac ? path.join(home, 'Applications/batreader.command') :
-  path.join(process.env.XDG_DATA_HOME || path.join(home, '.local/share'), 'applications/batreader.desktop');
+const launcherDir = mac ? path.join(home, 'Applications') :
+  path.join(process.env.XDG_DATA_HOME || path.join(home, '.local/share'), 'applications');
 
 function profiles() {
   const shell = path.basename(process.env.SHELL || (mac ? 'zsh' : 'bash'));
@@ -34,11 +34,14 @@ function addToPath(file, edits) {
   edits.push({ file, created, text });
 }
 
-function addLauncher(edits) {
+function addLauncher(edits, web = false) {
+  const name = web ? 'batreader Web' : 'batreader';
+  const launcher = path.join(launcherDir, mac ? `${name}.command` : web ? 'batreader-web.desktop' : 'batreader.desktop');
   if (existsSync(launcher)) return;
+  const args = web ? ' web' : '';
   const exec = command.replaceAll('%', '%%').replace(/["`$\\]/g, '\\$&').replaceAll('\\', '\\\\');
-  const text = mac ? '#!/bin/sh\nexec "$HOME/.local/lib/batreader/bin/batreader" "$@"\n' :
-    `[Desktop Entry]\nType=Application\nName=batreader\nExec="${exec}"\nTerminal=true\nCategories=Office;Viewer;\n`;
+  const text = mac ? `#!/bin/sh\nexec "$HOME/.local/lib/batreader/bin/batreader"${args} "$@"\n` :
+    `[Desktop Entry]\nType=Application\nName=${name}\nExec="${exec}"${args}\nTerminal=true\nCategories=Office;Viewer;\n`;
   mkdirSync(path.dirname(launcher), { recursive: true });
   writeFileSync(launcher, text, { flag: 'wx', mode: mac ? 0o755 : 0o644 });
   edits.push({ file: launcher, created: true, text });
@@ -75,6 +78,7 @@ exec "$app/node" "$app/cli/cli.js" "$@"
   try {
     for (const profile of profiles()) addToPath(profile, added);
     addLauncher(added);
+    addLauncher(added, true);
     writeFileSync(path.join(stage, 'install.json'), JSON.stringify({ marker, edits: [...(previous?.edits || []), ...added] }));
     if (previous) renameSync(root, backup);
     renameSync(stage, root);
@@ -83,7 +87,8 @@ exec "$app/node" "$app/cli/cli.js" "$@"
     undo(added);
     throw error;
   }
-  console.log(`batreader ${version} installed. Open a new terminal and type batreader.`);
+  console.log(`batreader ${version} installed. Open a new terminal.`);
+  console.log('Run batreader for the terminal library or batreader web for the browser reader.');
   console.log(`To start in this terminal, run "$HOME/.local/lib/batreader/bin/batreader"`);
   console.log('To remove the app and keep your library, run batreader uninstall.');
 }
