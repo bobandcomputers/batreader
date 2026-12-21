@@ -32,7 +32,19 @@ See the [installation guide](docs/installation.md) for shortcuts, backups, comma
 
 Run `batreader web` for the library or `batreader read "My Book.epub" --web` for a single book. The terminal and browser share reading progress, bookmarks, vocabulary and theme. Each browser remembers its own fonts and highlights.
 
-To read on a phone or tablet, follow the [local network setup](docs/browser-reader.md#read-from-a-phone-or-tablet). The computer hosting your books must stay awake and connected.
+### Read on your phone or tablet
+
+Put your phone and the computer with your books on the same trusted local network. On the computer, run:
+
+```sh
+batreader web --lan-http
+```
+
+Scan the QR code printed in the terminal with your phone. Your phone opens the paired library in its browser. Keep the computer awake and leave batreader running while you read. Press `Ctrl+C` in the computer's terminal to stop.
+
+In the phone reader, tap **Aa → Typeface → Load system fonts** to see fonts installed on the computer hosting batreader. On HTTPS, browsers that support local font access can also list fonts installed on your phone after you grant permission. Otherwise, type an installed font's family name under **Use a font by name**. Host fonts load onto your phone when selected, so you do not need to install them there. Font, size, spacing and highlights are saved separately in each browser.
+
+For HTTPS setup and more phone controls, see the [phone and tablet guide](docs/browser-reader.md#read-from-a-phone-or-tablet).
 
 ## Terminal reader
 
