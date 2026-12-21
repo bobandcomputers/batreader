@@ -19,41 +19,44 @@ interface ApiPhonetic { text?: string }
 interface ApiMeaning { partOfSpeech?: string; definitions?: Array<{ definition?: string; example?: string; synonyms?: string[] }> }
 interface ApiEntry { word?: string; phonetic?: string; phonetics?: ApiPhonetic[]; meanings?: ApiMeaning[] }
 
-export async function fetchOnline(word: string, timeoutMs: number): Promise<OnlineResult> {
-  // Fixed slices of the caller's budget: worst case (every source hangs) still
-  // ends within timeoutMs, and fast failures (a 403 lands in ~1s) leave the
-  // later sources their full slices.
-  const slices = [0.4, 0.35, 0.25].map((f) => Math.max(1200, Math.round(timeoutMs * f)));
-  const sources: Array<(w: string, t: number) => Promise<OnlineResult>> = [
+export async function fetchOnline(word: string, timeoutMs: number, signal?: AbortSignal): Promise<OnlineResult> {
+  const sources: Array<(w: string, t: number, signal: AbortSignal) => Promise<OnlineResult>> = [
     fetchDictionaryApi, fetchWiktionary, fetchDatamuse,
   ];
-  let negatives = 0;      // sources that definitively answered "unknown"
-  let unreachable = false; // sources that could not answer (network, bot wall)
-  for (let i = 0; i < sources.length; i++) {
-    let res: OnlineResult;
-    try {
-      res = await sources[i]!(word, slices[i]!);
-    } catch {
-      res = { kind: 'unreachable' }; // never let one source kill the chain
-    }
-    if (res.kind === 'found') return res;
-    if (res.kind === 'unreachable') unreachable = true;
-    else negatives++;
+  // Ask independent providers at the same time. The first usable definition
+  // wins, while the aggregate result below still distinguishes "unknown" from
+  // "the network was unavailable" when every provider finishes without one.
+  const controller = new AbortController();
+  const combinedSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+  if (signal?.aborted) return { kind: 'unreachable' };
+  const attempts = sources.map(source => source(word, Math.max(1200, timeoutMs), combinedSignal).catch((): OnlineResult => ({ kind: 'unreachable' })));
+  let resolveFirst: ((result: OnlineResult) => void) | undefined;
+  const firstFound = new Promise<OnlineResult>(resolve => {
+    resolveFirst = result => { controller.abort(); resolve(result); };
+  });
+  for (const attempt of attempts) {
+    void attempt.then(result => { if (result.kind === 'found') resolveFirst?.(result); });
   }
-  // not found only when the reachable sources AGREE the word is unknown
-  // (≥2 negatives, or 1 negative with nothing else having failed); a single
-  // negative beside a failure stays retryable — the failed source may know it.
-  return negatives >= 2 || (negatives === 1 && !unreachable)
-    ? { kind: 'not_found' }
-    : { kind: 'unreachable' };
+  const aggregate = Promise.all(attempts).then(results => {
+    let negatives = 0;
+    let unreachable = false;
+    for (const result of results) {
+      if (result.kind === 'unreachable') unreachable = true;
+      else negatives++;
+    }
+    return negatives >= 2 || (negatives === 1 && !unreachable)
+      ? { kind: 'not_found' } as const
+      : { kind: 'unreachable' } as const;
+  });
+  return Promise.race([firstFound, aggregate]);
 }
 
 /** Source 1 — dictionaryapi.dev. */
-async function fetchDictionaryApi(word: string, timeoutMs: number): Promise<OnlineResult> {
+async function fetchDictionaryApi(word: string, timeoutMs: number, signal?: AbortSignal): Promise<OnlineResult> {
   const url = `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`;
   let data: ApiEntry[];
   try {
-    const res = await guardedFetch(url, { timeoutMs, maxBytes: 512 * 1024, accept: 'application/json' });
+    const res = await guardedFetch(url, { timeoutMs, maxBytes: 512 * 1024, accept: 'application/json', signal });
     if (res.status === 404) return { kind: 'not_found' };        // genuine: the API knows the word is unknown
     if (res.status >= 400) return { kind: 'unreachable' };       // outage / rate limit / bot wall
     data = JSON.parse(new TextDecoder().decode(res.bytes));
@@ -94,11 +97,11 @@ async function fetchDictionaryApi(word: string, timeoutMs: number): Promise<Onli
 interface WiktEntry { partOfSpeech?: string; definitions?: Array<{ definition?: string }> }
 
 /** Source 2 — Wiktionary REST definitions (English section only, tags stripped). */
-async function fetchWiktionary(word: string, timeoutMs: number): Promise<OnlineResult> {
+async function fetchWiktionary(word: string, timeoutMs: number, signal?: AbortSignal): Promise<OnlineResult> {
   const url = `https://en.wiktionary.org/api/rest_v1/page/definition/${encodeURIComponent(word)}`;
   let data: { en?: WiktEntry[] };
   try {
-    const res = await guardedFetch(url, { timeoutMs, maxBytes: 512 * 1024, accept: 'application/json' });
+    const res = await guardedFetch(url, { timeoutMs, maxBytes: 512 * 1024, accept: 'application/json', signal });
     if (res.status === 404) return { kind: 'not_found' };
     if (res.status >= 400) return { kind: 'unreachable' };
     data = JSON.parse(new TextDecoder().decode(res.bytes));
@@ -127,11 +130,11 @@ export function parseWiktionaryDefinition(data: { en?: WiktEntry[] }): Pick<Dict
 }
 
 /** Source 3 — Datamuse (WordNet definitions, `md=d`). */
-async function fetchDatamuse(word: string, timeoutMs: number): Promise<OnlineResult> {
+async function fetchDatamuse(word: string, timeoutMs: number, signal?: AbortSignal): Promise<OnlineResult> {
   const url = `https://api.datamuse.com/words?sp=${encodeURIComponent(word)}&md=d&max=10`;
   let data: Array<{ word?: string; defs?: string[] }>;
   try {
-    const res = await guardedFetch(url, { timeoutMs, maxBytes: 512 * 1024, accept: 'application/json' });
+    const res = await guardedFetch(url, { timeoutMs, maxBytes: 512 * 1024, accept: 'application/json', signal });
     if (res.status === 404) return { kind: 'not_found' };
     if (res.status >= 400) return { kind: 'unreachable' };
     data = JSON.parse(new TextDecoder().decode(res.bytes));

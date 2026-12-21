@@ -18,8 +18,8 @@ import { cacheDir, ensureDir } from '../paths.js';
 import { SUPPORTED } from '../reader/import.js';
 import { THEMES, DEFAULT_THEME_NAME } from '../ui/theme.js';
 import { loadConfig } from '../config.js';
-import { lookup } from '../dict/service.js';
-import { fetchFarsi } from '../dict/farsi.js';
+import { lookup, lookupLocal, lookupOnline } from '../dict/service.js';
+import { fetchFarsi, readCachedFarsi } from '../dict/farsi.js';
 import { explainInContext } from '../dict/context.js';
 import { loadVocabulary, saveVocabEntry, setVocabNote } from '../dict/notebook.js';
 import { sentenceForOccurrence } from '../dict/words.js';
@@ -44,7 +44,11 @@ export async function startWebServer(options: WebServerOptions = {}) {
   const streams = new Set<ServerResponse>();
   const fontFiles = new Map<string, string>();
   let fontCatalog: Promise<Array<{ family: string; faces: Array<{ id: string; style: 'normal' | 'italic'; weight: number }> }>> | undefined;
-  const assetsDir = [path.join(import.meta.dirname, 'public'), path.join(import.meta.dirname, '../web/public')].find(p => existsSync(path.join(p, 'app.js')));
+  const assetsDir = [
+    path.join(import.meta.dirname, 'public'),
+    path.join(import.meta.dirname, '../web/public'),
+    path.resolve('dist/src/web/public'),
+  ].find(p => existsSync(path.join(p, 'app.js')));
   if (!assetsDir) throw new Error('Browser assets are missing. Run npm run build first.');
   let originPort = 0;
   let previousState = '';
@@ -95,6 +99,8 @@ export async function startWebServer(options: WebServerOptions = {}) {
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
+    const requestController = new AbortController();
+    res.once('close', () => { if (!res.writableEnded) requestController.abort(); });
     res.setHeader('x-content-type-options', 'nosniff');
     res.setHeader('referrer-policy', 'no-referrer');
     res.setHeader('cache-control', 'no-store');
@@ -181,7 +187,7 @@ export async function startWebServer(options: WebServerOptions = {}) {
       documents.delete(id); coverCache.delete(id);
       broadcast({ libraryChanged: true }); json(res, { bookId: id }); return;
     }
-    const match = route.match(/^\/api\/books\/([\w-]+)(?:\/(cover|progress|lookup|explain|vocabulary))?$/);
+    const match = route.match(/^\/api\/books\/([\w-]+)(?:\/(cover|progress|lookup|lookup-online|farsi|explain|vocabulary))?$/);
     if (match) {
       const [, id, action] = match;
       if (action === 'cover' && method === 'GET') {
@@ -212,7 +218,7 @@ export async function startWebServer(options: WebServerOptions = {}) {
           writer: `web-${text(input.writer, 100)}`, updatedAt: Date.now() }, expected);
         broadcast({ progress: { [id]: rec } }); json(res, rec); return;
       }
-      if (['lookup', 'explain', 'vocabulary'].includes(action ?? '') && method === 'POST') {
+      if (['lookup', 'lookup-online', 'farsi', 'explain', 'vocabulary'].includes(action ?? '') && method === 'POST') {
         const input = await jsonBody(req);
         const section = doc.sections[integer(input.sectionIdx, 0, doc.sections.length - 1)];
         const block = readingText(section.blocks[integer(input.block, 0, section.blocks.length - 1)]);
@@ -225,8 +231,21 @@ export async function startWebServer(options: WebServerOptions = {}) {
         if (!word || word.length > 100) throw new HttpError(400, 'Select a word of at most 100 characters.');
         const phrase = input.phrase === true;
         const cfg = await loadConfig();
-        const result = await lookup(word, cfg.dict, { prev: tokens[index - 1]?.[0], next: tokens[index + 1]?.[0] });
-        const selected = phrase && result.phraseCandidates[0] ? await lookup(result.phraseCandidates[0], cfg.dict) : result;
+        if (action === 'farsi') {
+          const farsi = await fetchFarsi(word.toLowerCase(), cfg.dict, requestController.signal);
+          json(res, { farsi }); return;
+        }
+        const neighbors = { prev: tokens[index - 1]?.[0], next: tokens[index + 1]?.[0] };
+        const local = await lookupLocal(word, cfg.dict, neighbors);
+        const phraseWord = phrase ? local.result.phraseCandidates[0] : undefined;
+        const phraseLocal = phraseWord ? await lookupLocal(phraseWord, cfg.dict) : undefined;
+        let selected = action === 'lookup-online'
+          ? await lookupOnline(phraseWord ?? word, cfg.dict, requestController.signal)
+          : action === 'lookup'
+            ? phraseLocal ? { ...phraseLocal.result, phraseCandidates: local.result.phraseCandidates } : local.result
+            : await lookup(word, cfg.dict, neighbors);
+        if (action === 'lookup-online') selected = { ...selected, phraseCandidates: local.result.phraseCandidates };
+        if (action !== 'lookup' && action !== 'lookup-online' && phraseWord) selected = await lookup(phraseWord, cfg.dict);
         const sentence = sentenceForOccurrence(block, tokens.slice(0, index).filter(t => cleanWordToken(t[0]).toLowerCase() === word.toLowerCase()).length, word) ?? block.slice(0, 400);
         if (action === 'explain') { json(res, await explainInContext(word, selected.entry, sentence, cfg)); return; }
         if (action === 'vocabulary') {
@@ -235,9 +254,14 @@ export async function startWebServer(options: WebServerOptions = {}) {
           const saved = await saveVocabEntry({ word, lemma: selected.entry.lemma, definition: sense.definition, sensePos: sense.pos, sentence, bookTitle: doc.meta.title, location: `Section ${Number(input.sectionIdx) + 1}`, note: text(input.note ?? '', 4000) });
           broadcast({ vocabularyChanged: true }); json(res, saved); return;
         }
+        if (action === 'lookup-online') {
+          json(res, { word, sentence, result: selected, pendingOnline: false }); return;
+        }
         const prefs = await loadPrefs();
-        const farsi = (prefs.farsi ?? cfg.dict.farsi) ? await fetchFarsi(word.toLowerCase(), cfg.dict) : null;
-        json(res, { word, sentence, result: selected, farsi }); return;
+        const farsiEnabled = prefs.farsi ?? cfg.dict.farsi;
+        const cachedFarsi = farsiEnabled ? await readCachedFarsi(word.toLowerCase()) : null;
+        const pendingOnline = action === 'lookup' && cfg.dict.online && Boolean(phraseLocal?.onlineWord ?? local.onlineWord);
+        json(res, { word, sentence, result: selected, pendingOnline, farsi: cachedFarsi ?? null, farsiPending: farsiEnabled && cachedFarsi === undefined }); return;
       }
     }
     if (method === 'GET' && route === '/api/vocabulary') { json(res, await loadVocabulary()); return; }

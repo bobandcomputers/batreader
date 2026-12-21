@@ -97,6 +97,20 @@ test('service: unknown word offline → clean notFound (no negative written — 
   assert.equal(r2.notFound, true);
 });
 
+test('local lookup returns unknown words without making a network request', async () => {
+  const { lookupLocal } = await import('../src/dict/service.js');
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (() => { calls++; return Promise.reject(new Error('unexpected network request')); }) as unknown as typeof fetch;
+  try {
+    const local = await lookupLocal('noSuchWordForLocalLookup', { online: true, farsi: false, timeoutMs: 500, cacheTtlMs: 30 * 24 * 3600_000 });
+    assert.equal(local.result.entry, null);
+    assert.equal(local.result.notFound, true);
+    assert.equal(local.onlineWord, 'noSuchWordForLocalLookup');
+    assert.equal(calls, 0);
+  } finally { globalThis.fetch = realFetch; }
+});
+
 test('negative cache: genuine 404 suppresses online retries; unreachable negatives retry soon', async () => {
   const { writeCache, readCache } = await import('../src/dict/cache.js');
   // genuine 404 → not_found reason → suppresses online for the full TTL
@@ -295,6 +309,34 @@ test('fetchFarsi: seeded cache is served without any network round trip', async 
   assert.equal(await fetchFarsi('zzqqxx', cfg), null);
 });
 
+test('fetchFarsi: service failures are suppressed briefly, then retried', async () => {
+  const { fetchFarsi, faCachePath } = await import('../src/dict/farsi.js');
+  const { readFile, writeFile } = await import('node:fs/promises');
+  const realFetch = globalThis.fetch;
+  const cfg = { ...offline, farsi: true };
+  let calls = 0;
+  try {
+    globalThis.fetch = (() => {
+      calls++;
+      return Promise.resolve(new Response('temporarily unavailable', { status: 503 }));
+    }) as unknown as typeof fetch;
+    assert.equal(await fetchFarsi('briefFarsiFailure', cfg), null);
+    const file = faCachePath('briefFarsiFailure');
+    const record = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(record.retrySoon, true);
+    globalThis.fetch = (() => {
+      calls++;
+      return Promise.resolve(new Response('<b>معنی</b>: دریا<hr>', { status: 200 }));
+    }) as unknown as typeof fetch;
+    assert.equal(await fetchFarsi('briefFarsiFailure', cfg), null);
+    assert.equal(calls, 1, 'short failure cache avoids an immediate second request');
+    record.savedAt = Date.now() - 61_000;
+    await writeFile(file, JSON.stringify(record));
+    assert.deepEqual(await fetchFarsi('briefFarsiFailure', cfg), { text: 'دریا', others: undefined });
+    assert.equal(calls, 2, 'expired failure cache retries the service');
+  } finally { globalThis.fetch = realFetch; }
+});
+
 test('parseWiktionaryDefinition: tags stripped, empty entries skipped, capped at 12 senses', async () => {
   const { parseWiktionaryDefinition } = await import('../src/dict/online.js');
   const senses = parseWiktionaryDefinition({
@@ -340,21 +382,27 @@ test('parseDatamuse: pos letter mapped, exact spelling preferred over homographs
   assert.equal(parseDatamuse([{ word: 'whale', defs: ['n\t'] }], 'whale'), null);
 });
 
-test('online chain: falls through a dead first source to Wiktionary, and attribution follows', async () => {
+test('online lookup: returns the first usable provider and stops slower in-flight requests', async () => {
   const mod = await import('../src/dict/online.js');
   const realFetch = globalThis.fetch;
   const calls: string[] = [];
-  const fake = (url: string | URL): Promise<Response> => {
+  let resolveWiktionary: ((response: Response) => void) | undefined;
+  let datamuseStarted = false;
+  const wiktionaryResponse = () => new Response(JSON.stringify({ en: [{ partOfSpeech: 'Noun', definitions: [{ definition: 'a very large <b>marine mammal</b>.' }] }] }), { status: 200 });
+  const fake = (url: string | URL, init?: RequestInit): Promise<Response> => {
     const u = String(url);
     calls.push(u);
-    if (u.includes('dictionaryapi.dev')) {
-      return Promise.resolve(new Response('<!DOCTYPE html>Just a moment…', { status: 403 }));
-    }
     if (u.includes('en.wiktionary.org')) {
-      const body = JSON.stringify({ en: [{ partOfSpeech: 'Noun', definitions: [{ definition: 'a very large <b>marine mammal</b>.' }] }] });
-      return Promise.resolve(new Response(body, { status: 200 }));
+      return new Promise(resolve => {
+        resolveWiktionary = resolve;
+        if (datamuseStarted) resolve(wiktionaryResponse());
+      });
     }
-    return Promise.resolve(new Response('should not be called', { status: 500 }));
+    if (u.includes('datamuse')) {
+      datamuseStarted = true;
+      resolveWiktionary?.(wiktionaryResponse());
+    }
+    return new Promise((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true }));
   };
   globalThis.fetch = fake as unknown as typeof fetch;
   try {
@@ -366,7 +414,9 @@ test('online chain: falls through a dead first source to Wiktionary, and attribu
       assert.deepEqual(res.entry.sources, ['en.wiktionary.org']);
       assert.equal(res.entry.headword, 'whale');
     }
-    assert.ok(!calls.some((c) => c.includes('datamuse')), 'a found result stops the chain before later sources');
+    assert.ok(calls.some(c => c.includes('dictionaryapi.dev')));
+    assert.ok(calls.some(c => c.includes('en.wiktionary.org')));
+    assert.ok(calls.some(c => c.includes('datamuse')));
   } finally {
     globalThis.fetch = realFetch;
   }

@@ -46,13 +46,13 @@ export function faCachePath(word: string): string {
   return path.join(cacheDir(), 'dict', 'fa', `${safe}.json`);
 }
 
-interface FaRecord { t: FarsiTranslation | null; savedAt: number }
+interface FaRecord { t: FarsiTranslation | null; savedAt: number; retrySoon?: boolean }
 
 async function readFaCache(word: string): Promise<FarsiTranslation | null | undefined> {
   try {
     const rec = JSON.parse(await readFile(faCachePath(word), 'utf8')) as FaRecord;
     if (typeof rec.savedAt !== 'number') return undefined;
-    const ttl = rec.t ? FOUND_TTL_MS : MISS_TTL_MS;
+    const ttl = rec.retrySoon ? 60_000 : rec.t ? FOUND_TTL_MS : MISS_TTL_MS;
     if (Date.now() - rec.savedAt > ttl) return undefined;
     return rec.t;
   } catch {
@@ -60,19 +60,24 @@ async function readFaCache(word: string): Promise<FarsiTranslation | null | unde
   }
 }
 
-async function writeFaCache(word: string, t: FarsiTranslation | null): Promise<void> {
+/** Read only the local Persian cache so the main dictionary response stays fast. */
+export async function readCachedFarsi(word: string): Promise<FarsiTranslation | null | undefined> {
+  return readFaCache(word);
+}
+
+async function writeFaCache(word: string, t: FarsiTranslation | null, retrySoon = false): Promise<void> {
   try {
     const file = faCachePath(word);
     await mkdir(path.dirname(file), { recursive: true });
     const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-    await writeFile(tmp, JSON.stringify({ t, savedAt: Date.now() } satisfies FaRecord), 'utf8');
+    await writeFile(tmp, JSON.stringify({ t, savedAt: Date.now(), retrySoon: retrySoon || undefined } satisfies FaRecord), 'utf8');
     await rename(tmp, file);
   } catch { /* cache is best-effort */ }
 }
 
 /* ---- fetch ---- */
 
-export async function fetchFarsi(word: string, cfg: DictConfig): Promise<FarsiTranslation | null> {
+export async function fetchFarsi(word: string, cfg: DictConfig, signal?: AbortSignal): Promise<FarsiTranslation | null> {
   const cached = await readFaCache(word);
   if (cached !== undefined) return cached;
   try {
@@ -81,11 +86,14 @@ export async function fetchFarsi(word: string, cfg: DictConfig): Promise<FarsiTr
       timeoutMs: cfg.timeoutMs,
       maxBytes: 512 * 1024,
       accept: 'text/html',
+      signal,
     });
     const t = res.status === 200 ? parseAbadis(new TextDecoder().decode(res.bytes)) : null;
-    await writeFaCache(word, t);
+    if (res.status === 200 || res.status === 404 || res.status === 410) await writeFaCache(word, t);
+    else await writeFaCache(word, null, true);
     return t;
   } catch {
+    if (!signal?.aborted) await writeFaCache(word, null, true);
     return null; // network/guard failure — retryable, so no miss marker
   }
 }

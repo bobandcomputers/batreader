@@ -69,8 +69,11 @@ interface LookupResponse {
     note?: string;
   };
   farsi?: { text: string; others?: string } | null;
+  pendingOnline?: boolean;
+  farsiPending?: boolean;
 }
 interface Explanation { analysis: null | { explanation: string; paraphrase?: string; idiom?: string; ambiguous?: boolean; senseIndex: number | null; aiGenerated: true }; unavailable?: string }
+interface FarsiResponse { farsi: { text: string; others?: string } | null }
 
 class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly detail?: unknown) { super(message); }
@@ -661,6 +664,7 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
   const [toast, setToast] = useState('');
   const highlights = useHighlights(opened?.fingerprint, sectionIdx, setToast);
   const [lookupState, setLookupState] = useState<LookupState>({ status: 'idle' });
+  const lookupAbort = useRef<AbortController | undefined>(undefined);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchRan, setSearchRan] = useState(false);
   const [writer] = useState(() => {
@@ -683,6 +687,10 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
     try { return localStorage.getItem('batreader.controlsPinned') === 'true'; } catch { return false; }
   });
   const [immersive, setImmersive] = useState(false);
+  useEffect(() => {
+    if (panel !== 'dictionary') lookupAbort.current?.abort();
+  }, [panel]);
+  useEffect(() => () => lookupAbort.current?.abort(), []);
   function togglePin() {
     setControlsPinned(!controlsPinned);
     try { localStorage.setItem('batreader.controlsPinned', String(!controlsPinned)); } catch { /* Session only. */ }
@@ -911,17 +919,47 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
     const block = Number(target.dataset.block);
     const location = { sectionIdx, block, offset };
     lookupBase.current = location;
+    lookupAbort.current?.abort();
     setPanel('dictionary');
     setLookupState({ status: 'loading' });
     void requestLookup(location, false);
   }
 
   async function requestLookup(base: NonNullable<typeof lookupBase.current>, phrase: boolean) {
+    lookupAbort.current?.abort();
+    const controller = new AbortController();
+    lookupAbort.current = controller;
     try {
-      const data = await api<LookupResponse>(`/api/books/${encodeURIComponent(bookId)}/lookup`, json('POST', { ...base, phrase }));
-      if (base === lookupBase.current) setLookupState({ status: 'ready', data });
+      const data = await api<LookupResponse>(`/api/books/${encodeURIComponent(bookId)}/lookup`, { ...json('POST', { ...base, phrase }), signal: controller.signal });
+      if (base !== lookupBase.current) return;
+      setLookupState({ status: 'ready', data, farsiLoading: Boolean(data.farsiPending) });
+      if (data.pendingOnline) void requestOnlineLookup(base, phrase, controller.signal);
+      if (data.farsiPending) void requestFarsiLookup(base, controller.signal);
     } catch (reason) {
+      if (controller.signal.aborted) return;
       if (base === lookupBase.current) setLookupState({ status: 'error', error: reason instanceof Error ? reason.message : 'Lookup failed.' });
+    }
+  }
+
+  async function requestOnlineLookup(base: NonNullable<typeof lookupBase.current>, phrase: boolean, signal: AbortSignal) {
+    try {
+      const data = await api<LookupResponse>(`/api/books/${encodeURIComponent(bookId)}/lookup-online`, { ...json('POST', { ...base, phrase }), signal });
+      if (base !== lookupBase.current) return;
+      setLookupState(current => current.data ? { ...current, data: { ...current.data, ...data, pendingOnline: false } } : current);
+    } catch (reason) {
+      if (signal.aborted || base !== lookupBase.current) return;
+      setLookupState(current => current.data ? { ...current, data: { ...current.data, pendingOnline: false, result: { ...current.data.result, note: reason instanceof Error ? reason.message : 'Online lookup failed.' } } } : current);
+    }
+  }
+
+  async function requestFarsiLookup(base: NonNullable<typeof lookupBase.current>, signal: AbortSignal) {
+    try {
+      const data = await api<FarsiResponse>(`/api/books/${encodeURIComponent(bookId)}/farsi`, { ...json('POST', base), signal });
+      if (base !== lookupBase.current) return;
+      setLookupState(current => current.data ? { ...current, farsiLoading: false, data: { ...current.data, farsi: data.farsi, farsiPending: false } } : current);
+    } catch {
+      if (signal.aborted || base !== lookupBase.current) return;
+      setLookupState(current => ({ ...current, farsiLoading: false }));
     }
   }
 
@@ -1390,10 +1428,12 @@ function DictionaryPanel({ state, loading, onPhrase, onExplain, onSave }: { stat
   if (state.status === 'error') return <p className="error-box" role="alert">{state.error}</p>;
   const data = state.data;
   if (!data) return <p>Select a word in the book to look it up.</p>;
+  const onlinePending = data.pendingOnline === true;
   const entry = data.result.entry;
   return <>
     <h3 className="dictionary-word">{entry?.headword ?? data.word}</h3>
     {entry?.phonetic && <p className="muted">{entry.phonetic}</p>}
+    {onlinePending && <p className="muted" role="status">Checking online dictionaries…</p>}
     {expanded && <blockquote className="sentence">{data.sentence}</blockquote>}
     {entry ? <>
       {entry.partial && <p className="muted">This dictionary result may be incomplete.</p>}
@@ -1408,6 +1448,7 @@ function DictionaryPanel({ state, loading, onPhrase, onExplain, onSave }: { stat
       <p className="muted small">Source: {entry.sources.join(', ') || 'local dictionary'}</p>
     </> : <p>{data.result.note || 'No definition was found.'}</p>}
     {expanded && data.result.phraseCandidates[0] && <div className="dictionary-actions"><button type="button" onClick={() => { setExpanded(false); onPhrase(); }}>Look up “{data.result.phraseCandidates[0]}”</button></div>}
+    {state.farsiLoading && <p className="muted" role="status">Loading Persian translation…</p>}
     {data.farsi && <section className="translation"><h3>Persian</h3><p className="farsi-text" lang="fa" dir="rtl">{data.farsi.text}</p>{data.farsi.others && <p className="farsi-text muted" lang="fa" dir="rtl">{data.farsi.others}</p>}</section>}
     <button type="button" className="lookup-toggle" aria-expanded={expanded} onClick={event => {
       setExpanded(!expanded);
@@ -1420,7 +1461,7 @@ function DictionaryPanel({ state, loading, onPhrase, onExplain, onSave }: { stat
   </>;
 }
 
-type LookupState = { status: 'idle' | 'loading' | 'error' | 'ready'; data?: LookupResponse; error?: string; explanation?: Explanation; explaining?: boolean; saved?: string; savedSense?: number; saving?: boolean };
+type LookupState = { status: 'idle' | 'loading' | 'error' | 'ready'; data?: LookupResponse; error?: string; explanation?: Explanation; explaining?: boolean; saved?: string; savedSense?: number; saving?: boolean; farsiLoading?: boolean };
 
 function VocabularyPanel({ version }: { version: number }) {
   const [entries, setEntries] = useState<VocabularyEntry[]>([]);

@@ -17,7 +17,7 @@ interface CacheRecord {
 }
 
 const NEGATIVE_TTL_MS = 7 * 24 * 3600_000;
-const UNREACHABLE_TTL_MS = 10 * 60_000; // network failures must retry soon
+const UNREACHABLE_TTL_MS = 60_000; // avoid hammering a failed service, but retry promptly
 
 function fileFor(lemma: string): string {
   const safe = lemma.replace(/[^a-z0-9'-]/gi, '_').slice(0, 60);
@@ -46,7 +46,7 @@ export async function writeCache(lemma: string, entry: DictEntry | null, reason?
       entry,
       reason: entry === null ? reason : undefined,
       savedAt: Date.now(),
-      remote: Boolean(entry?.sources.includes('dictionaryapi.dev')),
+      remote: Boolean(entry && entry.sources.some(source => source !== 'seed')),
     };
     const tmp = `${fileFor(lemma)}.tmp-${process.pid}-${Date.now()}`;
     await writeFile(tmp, JSON.stringify(rec), 'utf8');

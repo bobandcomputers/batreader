@@ -12,11 +12,30 @@ import { readCache, writeCache } from './cache.js';
 import { fetchOnline } from './online.js';
 import type { DictConfig } from '../config.js';
 
+export interface LocalLookup {
+  result: LookupResult;
+  /** The normalized word still worth sending to the online supplement. */
+  onlineWord?: string;
+}
+
 /** Adjacent words in the same paragraph can form a phrase with the headword. */
 export async function lookup(rawWord: string, cfg: DictConfig, neighbors?: { prev?: string; next?: string }): Promise<LookupResult> {
+  const local = await lookupLocal(rawWord, cfg, neighbors);
+  // Keep the terminal reader instant for bundled and cached definitions. The
+  // browser reader explicitly starts its online enrichment request separately.
+  if (!cfg.online || local.result.entry || !local.onlineWord) {
+    if (!local.result.entry && !local.result.note) local.result.note = cfg.online ? 'no definition found locally' : 'no definition found (online lookup disabled)';
+    return local.result;
+  }
+  const online = await lookupOnline(local.onlineWord, cfg);
+  return { ...online, phraseCandidates: local.result.phraseCandidates, wentOnline: true };
+}
+
+/** Resolve disk cache and the bundled dictionary without waiting on a network. */
+export async function lookupLocal(rawWord: string, cfg: DictConfig, neighbors?: { prev?: string; next?: string }): Promise<LocalLookup> {
   const headword = cleanWordToken(rawWord);
   const result: LookupResult = { entry: null, notFound: false, fromCache: false, wentOnline: false, phraseCandidates: detectPhrases(headword, neighbors) };
-  if (!headword || headword.length < 2) { result.note = 'nothing to look up'; return result; }
+  if (!headword || headword.length < 2) { result.note = 'nothing to look up'; return { result }; }
 
   // 1. persistent cache (a cached entry may have been merged from seed+online)
   let suppressOnline = false; // only a genuine 404 negative suppresses the online retry
@@ -24,7 +43,10 @@ export async function lookup(rawWord: string, cfg: DictConfig, neighbors?: { pre
     const hit = await readCache(candidate, cfg.cacheTtlMs);
     if (hit) {
       result.fromCache = true;
-      if (hit.entry) { result.entry = retarget(hit.entry, headword, candidate); return result; }
+      if (hit.entry) {
+        result.entry = retarget(hit.entry, headword, candidate);
+        return { result, ...(cfg.online && hit.entry.sources.includes('seed') ? { onlineWord: headword } : {}) };
+      }
       result.notFound = true; // negative cache — still try the seed before giving up
       if ((hit.reason ?? 'not_found') !== 'unreachable') suppressOnline = true;
     }
@@ -37,36 +59,34 @@ export async function lookup(rawWord: string, cfg: DictConfig, neighbors?: { pre
       result.notFound = false;
       result.entry = seeded;
       await writeCache(seeded.lemma, seeded); // prime the cache for next time
+      return { result, ...(cfg.online ? { onlineWord: headword } : {}) };
+    }
+  }
+  if (result.notFound && suppressOnline) { result.note = 'no definition found (offline result cached)'; return { result }; }
+  result.notFound = true;
+  return { result, onlineWord: headword };
+}
+
+/** Resolve the online supplement after the local result has already rendered. */
+export async function lookupOnline(rawWord: string, cfg: DictConfig, signal?: AbortSignal): Promise<LookupResult> {
+  const headword = cleanWordToken(rawWord);
+  const result: LookupResult = { entry: null, notFound: false, fromCache: false, wentOnline: true, phraseCandidates: [] };
+  let lastOnline: 'not_found' | 'unreachable' = 'unreachable';
+  for (const candidate of lemmaCandidates(headword).slice(0, 3)) {
+    const res = await fetchOnline(candidate, cfg.timeoutMs, signal);
+    if (res.kind === 'found') {
+      result.entry = retarget(res.entry, headword, candidate);
+      await writeCache(result.entry.lemma, result.entry);
       return result;
     }
+    if (res.kind === 'not_found') { lastOnline = 'not_found'; break; }
   }
-  if (result.notFound && suppressOnline) { result.note = 'no definition found (offline result cached)'; return result; }
-
-  // 3. online supplement — only when enabled; unreachable failures retry soon,
-  //    genuine 404s stay negative for the full TTL
-  if (cfg.online) {
-    result.wentOnline = true;
-    let lastOnline: 'not_found' | 'unreachable' = 'unreachable';
-    for (const candidate of lemmaCandidates(headword).slice(0, 3)) {
-      const res = await fetchOnline(candidate, cfg.timeoutMs);
-      if (res.kind === 'found') {
-        result.entry = retarget(res.entry, headword, candidate);
-        await writeCache(result.entry.lemma, result.entry);
-        return result;
-      }
-      if (res.kind === 'not_found') { lastOnline = 'not_found'; break; }
-      lastOnline = 'unreachable';
-    }
-    await writeCache(headword.toLowerCase(), null, lastOnline);
-    result.notFound = true;
-    result.note = lastOnline === 'not_found'
-      ? 'no definition found locally or online'
-      : 'No local definition. The online dictionary is unreachable.';
-    return result;
-  }
-
+  if (signal?.aborted) return result;
+  await writeCache(headword.toLowerCase(), null, lastOnline);
   result.notFound = true;
-  result.note = 'no definition found (online lookup disabled)';
+  result.note = lastOnline === 'not_found'
+    ? 'no definition found locally or online'
+    : 'No local definition. The online dictionary is unreachable.';
   return result;
 }
 
