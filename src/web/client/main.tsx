@@ -651,13 +651,21 @@ interface PdfJsDocument {
   getPage: (page: number) => Promise<PdfJsPage>;
 }
 interface PdfJsPage {
-  getViewport: (options: { scale: number }) => { width: number; height: number };
+  getViewport: (options: { scale: number } | number) => { width: number; height: number };
   render: (options: { canvasContext: CanvasRenderingContext2D; viewport: { width: number; height: number } }) => { promise: Promise<void>; cancel?: () => void };
   cleanup?: () => void;
 }
 
 let pdfJsPromise: Promise<PdfJsApi> | undefined;
 const pdfDocuments = new Map<string, Promise<PdfJsDocument>>();
+
+function pdfViewport(page: PdfJsPage, scale: number): { width: number; height: number } {
+  // The bundled pdf.js is 1.10, whose browser API takes a numeric scale. Newer
+  // builds take an options object, so accept either shape for future upgrades.
+  const legacy = page.getViewport(scale);
+  if (Number.isFinite(legacy.width) && Number.isFinite(legacy.height) && legacy.width > 0 && legacy.height > 0) return legacy;
+  return page.getViewport({ scale });
+}
 
 function loadPdfJs(): Promise<PdfJsApi> {
   if (pdfJsPromise) return pdfJsPromise;
@@ -737,16 +745,17 @@ function PdfPageFigure({ bookId, image, dimensions, alt }: { bookId: string; ima
         const pdf = await loadPdfDocument(bookId);
         if (cancelled) return;
         const page = await pdf.getPage(image.page!);
-        const base = page.getViewport({ scale: 1 });
+        const base = pdfViewport(page, 1);
         const renderWidth = Math.min(1200, Math.max(480, Math.round(base.width * 1.25)));
-        const viewport = page.getViewport({ scale: renderWidth / base.width });
+        const viewport = pdfViewport(page, renderWidth / base.width);
         canvas.width = Math.round(viewport.width);
         canvas.height = Math.round(viewport.height);
         const context = canvas.getContext('2d');
         if (!context) throw new Error('Canvas rendering is unavailable.');
         await page.render({ canvasContext: context, viewport }).promise;
         if (!cancelled) setReady(true);
-        page.cleanup?.();
+        // Keep the rendered canvas alive. The legacy PDF.js cleanup path can
+        // clear canvas-backed resources immediately after a render resolves.
       } catch (reason) {
         if (!cancelled) setError(reason instanceof Error ? reason.message : 'The page image could not be rendered.');
       }

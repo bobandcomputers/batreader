@@ -33,7 +33,10 @@ async function pdfjsLib(): Promise<any> {
 
 async function pdfjsDoc(body: Uint8Array): Promise<any> {
   const lib = await pdfjsLib();
-  return lib.getDocument(Buffer.from(body));
+  // pdf.js 1.10 treats Node Buffer differently from a browser-style typed
+  // array and can reject an otherwise valid cross-reference table. Keep the
+  // document input in the format used by its browser path.
+  return await lib.getDocument(new Uint8Array(body));
 }
 
 export async function validatePdfContent(body: Uint8Array): Promise<PdfValidation> {
