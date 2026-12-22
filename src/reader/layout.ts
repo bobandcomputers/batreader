@@ -4,19 +4,35 @@
  * Section-local cost only: no full-document pre-layout, ever.
  */
 
-import type { DocSection } from './doc-model.js';
+import type { DocImage, DocSection } from './doc-model.js';
 import { visualWidth } from '../util/text.js';
 
 // Section IDs such as s:0:p1 are only unique inside their own book.
 const layoutCache = new Map<DocSection, { width: number; lines: string[] }>();
 const WORD_SEG = new Intl.Segmenter('und', { granularity: 'word' });
 const GRAPHEME_SEG = new Intl.Segmenter('und', { granularity: 'grapheme' });
+const IMAGE_LINE = '\u0001batreader-image:';
 
-function blocksOf(section: DocSection): string[] {
-  const out: string[] = [];
-  if (section.title) out.push(`## ${section.title}`);
-  out.push(...section.blocks);
-  return out;
+export function imageLayoutLine(id: string, row: number): string {
+  return `${IMAGE_LINE}${id}:${row}`;
+}
+
+export function imageCaptionLine(id: string): string {
+  return `${IMAGE_LINE}${id}:caption`;
+}
+
+export function imageLayoutId(line: string): { id: string; row: number } | null {
+  const match = line.match(/^\u0001batreader-image:([\w-]+):(\d+|caption)$/);
+  return match ? { id: match[1]!, row: match[2] === 'caption' ? -1 : Number(match[2]) } : null;
+}
+
+export function isImageLayoutLine(line: string): boolean {
+  return imageLayoutId(line) !== null;
+}
+
+export function imageFrameRows(image: DocImage, width: number): number {
+  const aspect = image.width && image.height ? image.height / image.width : 0.75;
+  return Math.max(3, Math.min(18, Math.round(Math.max(1, Math.min(width, 72)) * aspect / 2)));
 }
 
 export function layoutSection(section: DocSection, width: number): string[] {
@@ -24,19 +40,42 @@ export function layoutSection(section: DocSection, width: number): string[] {
   if (hit?.width === width) return hit.lines;
 
   const out: string[] = [];
-  for (const block of blocksOf(section)) {
+  const images = [...(section.images ?? [])].sort((a, b) => a.afterBlock - b.afterBlock);
+  let imageIndex = 0;
+  const appendImages = (afterBlock: number): void => {
+    while (images[imageIndex]?.afterBlock === afterBlock) {
+      const image = images[imageIndex++]!;
+      for (let row = 0; row < imageFrameRows(image, width); row++) out.push(imageLayoutLine(image.id, row));
+      if (image.caption) out.push(imageCaptionLine(image.id));
+      out.push('');
+    }
+  };
+
+  if (section.title) {
+    const heading = `## ${section.title}`;
+    for (const part of heading.slice(3).split('\n')) {
+      for (const line of wrapParagraph(part, width)) out.push('## ' + line);
+    }
+    out.push('');
+  }
+  appendImages(0);
+  for (let blockIndex = 0; blockIndex < section.blocks.length; blockIndex++) {
+    const block = section.blocks[blockIndex]!;
     if (block.startsWith('## ')) {
       for (const part of block.slice(3).split('\n')) {
         for (const line of wrapParagraph(part, width)) out.push('## ' + line);
       }
       out.push('');
+      appendImages(blockIndex + 1);
       continue;
     }
     for (const para of block.split(/\n\n+/)) {
       const wrapped = wrapParagraph(para, width);
       out.push(...wrapped, '');
     }
+    appendImages(blockIndex + 1);
   }
+  while (imageIndex < images.length) appendImages(images[imageIndex]!.afterBlock);
   // small bounded cache; width changes are reflow-next-frame anyway
   if (layoutCache.size > 128) layoutCache.clear();
   layoutCache.set(section, { width, lines: out });

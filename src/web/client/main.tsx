@@ -21,7 +21,8 @@ interface ProgressRecord {
   revision?: number;
   writer?: string;
 }
-interface Section { stableId: string; kind: string; title?: string; blocks: string[]; page?: number; pageEnd?: number }
+interface SectionImage { id: string; alt: string; caption?: string; afterBlock: number; width?: number; height?: number; mediaType: string; page?: number }
+interface Section { stableId: string; kind: string; title?: string; blocks: string[]; images?: SectionImage[]; page?: number; pageEnd?: number }
 interface ReaderDocument {
   bookId: string;
   format: string;
@@ -642,6 +643,123 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
 }
 
+interface PdfJsApi {
+  PDFJS: { workerSrc?: string };
+  getDocument: (source: { url: string }) => { promise: Promise<PdfJsDocument> };
+}
+interface PdfJsDocument {
+  getPage: (page: number) => Promise<PdfJsPage>;
+}
+interface PdfJsPage {
+  getViewport: (options: { scale: number }) => { width: number; height: number };
+  render: (options: { canvasContext: CanvasRenderingContext2D; viewport: { width: number; height: number } }) => { promise: Promise<void>; cancel?: () => void };
+  cleanup?: () => void;
+}
+
+let pdfJsPromise: Promise<PdfJsApi> | undefined;
+const pdfDocuments = new Map<string, Promise<PdfJsDocument>>();
+
+function loadPdfJs(): Promise<PdfJsApi> {
+  if (pdfJsPromise) return pdfJsPromise;
+  pdfJsPromise = new Promise<PdfJsApi>((resolve, reject) => {
+    const existing = (window as Window & { pdfjsDistBuildPdf?: PdfJsApi }).pdfjsDistBuildPdf;
+    if (existing) { existing.PDFJS.workerSrc = '/pdf.worker.js'; resolve(existing); return; }
+    const script = document.createElement('script');
+    script.src = '/pdf.js';
+    script.async = true;
+    script.onload = () => {
+      const api = (window as Window & { pdfjsDistBuildPdf?: PdfJsApi }).pdfjsDistBuildPdf;
+      if (!api) { reject(new Error('The PDF renderer did not load.')); return; }
+      api.PDFJS.workerSrc = '/pdf.worker.js';
+      resolve(api);
+    };
+    script.onerror = () => reject(new Error('The PDF renderer could not load.'));
+    document.head.appendChild(script);
+  });
+  return pdfJsPromise;
+}
+
+function loadPdfDocument(bookId: string): Promise<PdfJsDocument> {
+  const source = `/api/books/${encodeURIComponent(bookId)}/source`;
+  let documentPromise = pdfDocuments.get(source);
+  if (!documentPromise) {
+    documentPromise = loadPdfJs().then(pdf => pdf.getDocument({ url: source }).promise);
+    pdfDocuments.set(source, documentPromise);
+  }
+  return documentPromise;
+}
+
+function mediaDimensions(image: SectionImage): { width: number; height: number } {
+  const width = image.width && image.width > 0 ? image.width : 800;
+  const height = image.height && image.height > 0 ? image.height : Math.round(width * .75);
+  return { width, height };
+}
+
+function BookImage({ bookId, image }: { bookId: string; image: SectionImage }) {
+  const dimensions = mediaDimensions(image);
+  const alt = image.alt || image.caption || 'Book illustration';
+  if (image.mediaType === 'application/pdf' && image.page) {
+    return <PdfPageFigure bookId={bookId} image={image} dimensions={dimensions} alt={alt} />;
+  }
+  return <EpubImageFigure bookId={bookId} image={image} dimensions={dimensions} alt={alt} />;
+}
+
+function EpubImageFigure({ bookId, image, dimensions, alt }: { bookId: string; image: SectionImage; dimensions: { width: number; height: number }; alt: string }) {
+  const [error, setError] = useState('');
+  return <figure className="book-figure">
+    {error ? <div className="book-media-fallback" role="status"><strong>{alt}</strong><span>{error}</span></div>
+      : <img src={`/api/books/${encodeURIComponent(bookId)}/media/${encodeURIComponent(image.id)}`} alt={alt} width={dimensions.width} height={dimensions.height} loading="lazy" decoding="async" onError={() => setError('This book image could not be loaded.')} />}
+    {image.caption && <figcaption>{image.caption}</figcaption>}
+  </figure>;
+}
+
+function PdfPageFigure({ bookId, image, dimensions, alt }: { bookId: string; image: SectionImage; dimensions: { width: number; height: number }; alt: string }) {
+  const figureRef = useRef<HTMLElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [error, setError] = useState('');
+  const [ready, setReady] = useState(false);
+  const [nearby, setNearby] = useState(false);
+  useEffect(() => {
+    const figure = figureRef.current;
+    if (!figure || !('IntersectionObserver' in window)) { setNearby(true); return; }
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) { setNearby(true); observer.disconnect(); }
+    }, { rootMargin: '800px 0px' });
+    observer.observe(figure);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    let cancelled = false;
+    const canvas = canvasRef.current;
+    if (!nearby || !canvas || !image.page) return;
+    void (async () => {
+      try {
+        const pdf = await loadPdfDocument(bookId);
+        if (cancelled) return;
+        const page = await pdf.getPage(image.page!);
+        const base = page.getViewport({ scale: 1 });
+        const renderWidth = Math.min(1200, Math.max(480, Math.round(base.width * 1.25)));
+        const viewport = page.getViewport({ scale: renderWidth / base.width });
+        canvas.width = Math.round(viewport.width);
+        canvas.height = Math.round(viewport.height);
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('Canvas rendering is unavailable.');
+        await page.render({ canvasContext: context, viewport }).promise;
+        if (!cancelled) setReady(true);
+        page.cleanup?.();
+      } catch (reason) {
+        if (!cancelled) setError(reason instanceof Error ? reason.message : 'The page image could not be rendered.');
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [bookId, image.page, nearby]);
+  return <figure ref={figureRef} className="book-figure book-pdf-figure">
+    {error ? <div className="book-media-fallback" role="status"><strong>{alt}</strong><span>{error}</span><a href={`/api/books/${encodeURIComponent(bookId)}/source#page=${image.page}`} target="_blank" rel="noreferrer">Open this PDF page</a></div>
+      : <canvas ref={canvasRef} role="img" aria-label={alt} width={dimensions.width} height={dimensions.height} data-ready={ready || undefined} />}
+    {image.caption && <figcaption>{image.caption}</figcaption>}
+  </figure>;
+}
+
 function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, onVocabularyChanged }: {
   bookId: string;
   bootstrap: Bootstrap;
@@ -999,6 +1117,24 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
   if (!doc) return <main className="page-message" role="status">Opening the book…</main>;
   if (!section) return <main className="page-message"><a href="#books" onClick={event => { event.preventDefault(); onLibrary(); }}>Back to library</a><h1>This book has no readable sections</h1><p>The file opened, but batreader could not find text to display.</p></main>;
 
+  const readingContent: ReactNode[] = [];
+  const sectionImages = [...(section.images ?? [])].sort((a, b) => a.afterBlock - b.afterBlock);
+  let imageIndex = 0;
+  for (let block = 0; block <= section.blocks.length; block++) {
+    while (sectionImages[imageIndex]?.afterBlock === block) {
+      const image = sectionImages[imageIndex]!;
+      readingContent.push(<BookImage key={`${section.stableId}-image-${imageIndex}`} bookId={bookId} image={image} />);
+      imageIndex++;
+    }
+    if (block >= section.blocks.length) break;
+    const raw = section.blocks[block]!;
+    const heading = raw.startsWith('## ');
+    const text = highlights.render(readingText(raw), block);
+    readingContent.push(heading
+      ? <h2 key={`${section.stableId}-${block}`} data-block={block} dir="auto">{text}</h2>
+      : <p key={`${section.stableId}-${block}`} data-block={block} dir="auto">{text}</p>);
+  }
+
   const controls = { controlsPinned, onTogglePin: togglePin };
   const chapter = section.title?.match(/^(chapter\s+(?:\d+|[ivxlcdm]+))\b[\s:–—.-]+(.+)$/is);
   const chapterName = chapter?.[2] || section.title || doc.meta.title || locationLabel(section, sectionIdx);
@@ -1047,13 +1183,7 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
     <main id="book-text" tabIndex={-1} key={section.stableId} className="reading-page" style={readingStyle}>
       <p className="chapter-label">{label.toLowerCase() === chapterName.toLowerCase() ? doc.meta.title || formatLabel(doc.format) : label}</p>
       <h1 className="chapter-title" dir="auto">{chapterName}</h1>
-      {section.blocks.length === 0 ? <p className="empty-state">This section has no extractable text.</p> : <div className="book-text" dir="auto" onClick={openDictionary}>
-        {section.blocks.map((raw, block) => {
-          const heading = raw.startsWith('## ');
-          const text = highlights.render(readingText(raw), block);
-          return heading ? <h2 key={`${section.stableId}-${block}`} data-block={block} dir="auto">{text}</h2> : <p key={`${section.stableId}-${block}`} data-block={block} dir="auto">{text}</p>;
-        })}
-      </div>}
+      {section.blocks.length === 0 && sectionImages.length === 0 ? <p className="empty-state">This section has no extractable text or images.</p> : <div className="book-text" dir="auto" onClick={openDictionary}>{readingContent}</div>}
       <nav className="chapter-nav" aria-label="Book sections">
         <button type="button" disabled={sectionIdx === 0} onClick={() => changeSection(sectionIdx - 1)}>Previous section</button>
         <button type="button" disabled={sectionIdx >= doc.sections.length - 1} onClick={() => changeSection(sectionIdx + 1)}>Next section</button>

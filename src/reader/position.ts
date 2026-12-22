@@ -1,6 +1,6 @@
 import type { DocSection, ReaderDocument } from './doc-model.js';
 import type { ProgressLocation, TextAnchor } from './persistence.js';
-import { layoutSection } from './layout.js';
+import { isImageLayoutLine, layoutSection } from './layout.js';
 import { readingStats, readingText } from './reading-stats.js';
 
 export { readingText };
@@ -16,6 +16,16 @@ function anchors(section: DocSection, width: number): TextAnchor[] {
     }
   }
   section.blocks.forEach((block, index) => {
+    let passedImage = false;
+    while (line < lines.length && isImageLayoutLine(lines[line]!)) {
+      result.push({ block: index, offset: 0 });
+      line++;
+      passedImage = true;
+    }
+    if (passedImage && lines[line] === '') {
+      result.push({ block: index, offset: 0 });
+      line++;
+    }
     const text = readingText(block);
     let cursor = 0;
     // Layout emits a separator for each paragraph within a source block.

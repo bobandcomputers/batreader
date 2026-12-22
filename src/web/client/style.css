@@ -134,6 +134,12 @@ p { line-height: 1.6; }
 .reading-page .book-text { animation: reader-content-in var(--motion-fast) var(--motion-ease) both; animation-delay: 60ms; }
 .book-text p { font-size: inherit; line-height: inherit; margin: 0 0 1em; white-space: pre-line; overflow-wrap: break-word; }
 .book-text h2 { font-size: 1.2em; line-height: 1.3; margin: 1.8em 0 1em; }
+.book-figure { margin: 2.25em 0; text-align: center; }
+.book-figure img, .book-figure canvas { display: block; width: auto; max-width: 100%; height: auto; margin: 0 auto; border: 1px solid var(--panel); background: var(--panel); }
+.book-pdf-figure canvas { width: 100%; }
+.book-figure figcaption { max-width: 42rem; margin: .7em auto 0; color: var(--secondary); font: 500 .84rem/1.45 system-ui,sans-serif; text-align: start; }
+.book-media-fallback { display: grid; gap: 6px; padding: 20px; border: 1px solid var(--rule); background: var(--panel); color: var(--text); text-align: start; }
+.book-media-fallback span { color: var(--secondary); font: .84rem/1.45 system-ui,sans-serif; }
 .drop-cap .book-text > p:first-child::first-letter { font-size: 3.3em; float: inline-start; line-height: .8; padding: .08em .08em 0 0; }
 mark { color: inherit; background: #ecc55059; box-decoration-break: clone; -webkit-box-decoration-break: clone; border-radius: 2px; }
 [data-scheme="dark"] mark { background: #e6b22c38; }

@@ -10,3 +10,5 @@ await build({
 });
 await copyFile('src/web/client/index.html', `${destination}/index.html`);
 await copyFile('src/web/client/style.css', `${destination}/app.css`);
+await copyFile('node_modules/pdf-parse/lib/pdf.js/v1.10.100/build/pdf.js', `${destination}/pdf.js`);
+await copyFile('node_modules/pdf-parse/lib/pdf.js/v1.10.100/build/pdf.worker.js', `${destination}/pdf.worker.js`);

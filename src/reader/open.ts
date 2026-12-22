@@ -11,7 +11,7 @@ import { sha256Hex } from '../util/hash.js';
 import { cacheDir, ensureDir } from '../paths.js';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { ReaderDocument } from './doc-model.js';
+import type { DocImage, ReaderDocument } from './doc-model.js';
 import { stableIdFor } from './doc-model.js';
 import { extractHtml } from '../content/extract.js';
 import { upsertLibrary, syncLibraryProgress } from './library.js';
@@ -140,11 +140,29 @@ async function buildDocument(
     // section keeps scrolling continuous (the flow logic lives at chunk
     // edges); chapter jumps stay page-accurate via pageToSection.
     const perChunk = Math.max(1, Math.min(10, Math.ceil(pdf.pages.length / 200)));
-    const chunks: Array<{ blocks: string[]; pages: string[]; firstPage: number; lastPage: number }> = [];
+    const chunks: Array<{ blocks: string[]; images: DocImage[]; pages: string[]; firstPage: number; lastPage: number }> = [];
     for (let i = 0; i < pdf.pages.length; i += perChunk) {
       const pageTexts = pdf.pages.slice(i, i + perChunk);
+      const blocks: string[] = [];
+      const images: DocImage[] = [];
+      for (let pageOffset = 0; pageOffset < pageTexts.length; pageOffset++) {
+        const pageNumber = i + pageOffset + 1;
+        const size = pdf.sizes[pageNumber - 1];
+        images.push({
+          id: `pdf-${pageNumber}`,
+          alt: `Page ${pageNumber} of the PDF`,
+          caption: `Page ${pageNumber}`,
+          afterBlock: blocks.length,
+          width: size?.width ?? 612,
+          height: size?.height ?? 792,
+          mediaType: 'application/pdf',
+          page: pageNumber,
+        });
+        blocks.push(...pageTexts[pageOffset]!.split(/\n{2,}/).map(b => b.replace(/[ \t]+/g, ' ').trim()).filter(b => b.length > 1));
+      }
       chunks.push({
-        blocks: pageTexts.join('\n\n').split(/\n{2,}/).map((b) => b.replace(/[ \t]+/g, ' ').trim()).filter((b) => b.length > 1),
+        blocks,
+        images,
         pages: pageTexts,
         firstPage: i + 1,
         lastPage: Math.min(pdf.pages.length, i + perChunk),
@@ -154,6 +172,7 @@ async function buildDocument(
       stableId: stableIdFor(bookId, i, `p${c.firstPage}`),
       kind: 'implicit' as const,
       blocks: c.blocks,
+      images: c.images,
       page: c.firstPage,
       pageEnd: c.lastPage,
     }));

@@ -1,6 +1,6 @@
 # batreader
 
-Read your own EPUBs, text-based PDFs, Markdown, HTML and plain text in the terminal or a browser. batreader keeps a local copy of each book and remembers where you stopped, even if you move the original file.
+Read your own EPUBs, PDFs, Markdown, HTML and plain text in the terminal or a browser. batreader keeps a local copy of each book and remembers where you stopped, even if you move the original file.
 
 ## Install
 
@@ -53,6 +53,8 @@ For HTTPS setup and more phone controls, see the [phone and tablet guide](docs/b
 You can read offline, search a book and bookmark passages.
 
 ![Chapter V of The Time Machine in the light theme, with the chapter list and reading progress on the left](docs/screenshots/reader.png)
+
+Figures and diagrams stay in the reading flow. EPUB images include their captions and accessible descriptions, and PDF pages are rendered alongside their extracted text. The browser keeps the original assets on the paired host. The terminal renders supported images when its color terminal allows it and keeps an alt-text fallback when it cannot.
 
 When you meet an unfamiliar word, look it up without leaving the page.
 

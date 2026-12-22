@@ -50,6 +50,8 @@ Open the featured book to resume reading, or tap **View all** for the alphabetic
 
 In the reader, **Aa** opens appearance settings. The list opens contents and bookmarks, and the bookmark button saves your position. Scroll down to hide controls and up to bring them back. Between the sun and moon buttons, open **More reading controls** for search, saved words, or **Keep controls visible**.
 
+Figures and diagrams remain in the reading flow. EPUB images are shown with their captions and accessible descriptions. PDF pages are rendered alongside the extracted text, which also makes scanned pages readable in the browser before optional OCR. Images stay on the host and are served only to the paired browser.
+
 Tap a word to look it up. To mark a passage, select the text and choose **Highlight**. Open **Highlights** to return to a passage or remove it. Highlights are stored in this browser, separately from the bookmarks shared with other devices.
 
 ## Shared state and reading settings
@@ -58,6 +60,6 @@ Tap a word to look it up. To mark a passage, select the text and choose **Highli
 - Font, favorite fonts, size, line spacing, column width, paragraph alignment, and drop caps are stored separately by each browser. A phone can use larger text without changing the desktop browser or terminal font.
 - If another device saves newer progress for the same book, the current reader offers a choice to move to that position or keep the position on this device. The page does not jump on its own.
 - The host keeps the book files. A phone needs the host to be running and reachable to continue reading. Uncached online dictionary results need an internet connection.
-- Scanned PDFs with little extractable text are identified in the reader. OCR is not available in the browser reader.
+- Scanned PDFs with little extractable text are identified in the reader. Their original pages are available in the browser; OCR remains a separate opt-in terminal action.
 
 The service binds only to localhost unless `--lan` or `--lan-http` is supplied. `--lan` uses HTTPS; `--lan-http` uses plain HTTP. Both modes require device pairing and use same-origin requests and a host allowlist. Do not forward the port through your router.

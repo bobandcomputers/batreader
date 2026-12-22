@@ -16,8 +16,24 @@ export interface DocSection {
   kind: 'chapter' | 'implicit' | 'heading';
   title?: string;
   blocks: string[];
+  /** Images appear before the text block at afterBlock, or after all text at blocks.length. */
+  images?: DocImage[];
   page?: number;              // pdf page anchor if available
   pageEnd?: number;           // pdf: last page this section covers (chunks span pages)
+}
+
+export interface DocImage {
+  id: string;
+  alt: string;
+  caption?: string;
+  afterBlock: number;
+  width?: number;
+  height?: number;
+  mediaType: string;
+  /** EPUB-internal path. Stripped from the document sent to browser clients. */
+  resource?: string;
+  /** PDF page number, 1-based. */
+  page?: number;
 }
 
 export function stableIdFor(bookId: string, idx: number, hints?: string): string {

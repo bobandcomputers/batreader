@@ -62,7 +62,11 @@ function notices() {
 
 async function bundle() {
   await build({
-    entryPoints: { 'cli/cli': 'dist/src/cli.js', 'reader/cover-worker': 'dist/src/reader/cover-worker.js' },
+    entryPoints: {
+      'cli/cli': 'dist/src/cli.js',
+      'reader/cover-worker': 'dist/src/reader/cover-worker.js',
+      'reader/media-worker': 'dist/src/reader/media-worker.js',
+    },
     outdir: app, bundle: true, format: 'esm', platform: 'node', target: 'node24',
     // Keep dynamic imports lazy. The cover URL is relative to the loaded UI module.
     splitting: true, chunkNames: 'chunks/[name]-[hash]',

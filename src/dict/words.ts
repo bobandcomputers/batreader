@@ -7,6 +7,7 @@ export interface LineWord { wordIdx: number; start: number; end: number; text: s
 
 /** Words of one laid-out line with their character spans (display form kept). */
 export function wordsOfLine(line: string): LineWord[] {
+  if (line.startsWith('\u0001batreader-image:')) return [];
   const out: LineWord[] = [];
   const re = /\S+/g;
   for (let m = re.exec(line); m; m = re.exec(line)) {
@@ -17,11 +18,12 @@ export function wordsOfLine(line: string): LineWord[] {
 
 /** The laid-out lines belong to paragraphs separated by blank lines. */
 export function paragraphOf(lines: string[], lineIdx: number): { text: string; startLine: number; wordsBefore: number } {
+  const imageLine = (line: string | undefined): boolean => line?.startsWith('\u0001batreader-image:') ?? false;
   let start = lineIdx;
-  while (start > 0 && lines[start - 1]!.trim() !== '') start--;
+  while (start > 0 && lines[start - 1]!.trim() !== '' && !imageLine(lines[start - 1])) start--;
   let end = lineIdx;
-  while (end < lines.length - 1 && lines[end + 1]!.trim() !== '') end++;
-  const slice = lines.slice(start, end + 1);
+  while (end < lines.length - 1 && lines[end + 1]!.trim() !== '' && !imageLine(lines[end + 1])) end++;
+  const slice = lines.slice(start, end + 1).filter(line => !imageLine(line));
   let wordsBefore = 0;
   for (let i = 0; i < lineIdx - start; i++) wordsBefore += wordsOfLine(slice[i]!).length;
   return { text: slice.join(' ').replace(/\s+/g, ' ').trim(), startLine: start, wordsBefore };

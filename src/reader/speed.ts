@@ -3,6 +3,8 @@
  * ORP = optimal recognition point, the letter the eye should fixate on.
  */
 
+import { isImageLayoutLine } from './layout.js';
+
 export interface RsvpToken {
   word: string;
   orp: number;      // index of the fixation letter
@@ -38,6 +40,7 @@ export function tokenizeLines(lines: string[], fromLine = 0): RsvpToken[] {
   const out: RsvpToken[] = [];
   for (let i = Math.max(0, fromLine); i < lines.length; i++) {
     const line = lines[i]!;
+    if (isImageLayoutLine(line)) continue;
     if (!line.trim()) {
       if (out.length) out[out.length - 1] = { ...out[out.length - 1]!, pause: Math.max(out[out.length - 1]!.pause, 3.0) };
       continue;

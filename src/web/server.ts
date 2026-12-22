@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import JSZip from 'jszip';
 import { DeviceAuth } from './auth.js';
 import { bookCover } from './covers.js';
 import { loadLibrary, upsertLibrary, flushLibraryWrites } from '../reader/library.js';
@@ -25,6 +26,7 @@ import { loadVocabulary, saveVocabEntry, setVocabNote } from '../dict/notebook.j
 import { sentenceForOccurrence } from '../dict/words.js';
 import { cleanWordToken } from '../dict/lemmatize.js';
 import { listSystemFontFaces } from '../reader/fonts.js';
+import type { ReaderDocument } from '../reader/doc-model.js';
 
 export interface WebServerOptions { port?: number; lan?: boolean; lanHttp?: boolean; cert?: string; key?: string }
 class HttpError extends Error { constructor(public status: number, message: string) { super(message); } }
@@ -41,6 +43,7 @@ export async function startWebServer(options: WebServerOptions = {}) {
   const hosts = new Set(['127.0.0.1', 'localhost', ...(allowLan ? addresses : [])]);
   const documents = new Map<string, Promise<OpenResult>>();
   const coverCache = new Map<string, Promise<Awaited<ReturnType<typeof bookCover>>>>();
+  const epubCache = new Map<string, Promise<JSZip>>();
   const streams = new Set<ServerResponse>();
   const fontFiles = new Map<string, string>();
   let fontCatalog: Promise<Array<{ family: string; faces: Array<{ id: string; style: 'normal' | 'italic'; weight: number }> }>> | undefined;
@@ -113,7 +116,7 @@ export async function startWebServer(options: WebServerOptions = {}) {
     const url = new URL(req.url ?? '/', `${tls ? 'https' : 'http'}://${host}`);
     const route = url.pathname;
     const method = req.method ?? 'GET';
-    if (method === 'GET' && ['/', '/app.js', '/app.css', '/favicon.ico'].includes(route)) {
+    if (method === 'GET' && ['/', '/app.js', '/app.css', '/pdf.js', '/pdf.worker.js', '/favicon.ico'].includes(route)) {
       if (route === '/favicon.ico') { res.writeHead(204).end(); return; }
       const name = route === '/' ? 'index.html' : route.slice(1);
       res.setHeader('content-type', name.endsWith('.html') ? 'text/html; charset=utf-8' : name.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8');
@@ -163,6 +166,38 @@ export async function startWebServer(options: WebServerOptions = {}) {
         lastOpenedAt: e.lastOpenedAt, progress: progress[e.bookId], cover: ['epub', 'pdf'].includes(e.format),
       }))); return;
     }
+    const sourceMatch = route.match(/^\/api\/books\/([\w-]+)\/source$/);
+    if (method === 'GET' && sourceMatch) {
+      const [, id] = sourceMatch;
+      const opened = await book(id!);
+      if (opened.doc.format !== 'pdf') throw new HttpError(404, 'This book has no PDF source.');
+      const data = await readFile(path.join(cacheDir(), 'content', id!, 'raw.bin'));
+      res.setHeader('content-type', 'application/pdf');
+      res.setHeader('content-length', String(data.length));
+      res.setHeader('cache-control', 'private, max-age=3600');
+      res.end(data); return;
+    }
+    const mediaMatch = route.match(/^\/api\/books\/([\w-]+)\/media\/([\w-]+)$/);
+    if (method === 'GET' && mediaMatch) {
+      const [, id, assetId] = mediaMatch;
+      const opened = await book(id!);
+      const image = opened.doc.sections.flatMap(section => section.images ?? []).find(item => item.id === assetId);
+      if (!image?.resource || !isBookImageType(image.mediaType)) throw new HttpError(404, 'Book image not found.');
+      let archive = epubCache.get(id!);
+      if (!archive) {
+        archive = JSZip.loadAsync(await readFile(path.join(cacheDir(), 'content', id!, 'raw.bin')));
+        epubCache.set(id!, archive);
+      }
+      const zip = await archive;
+      const file = zip.files[image.resource];
+      if (!file || file.dir) throw new HttpError(404, 'Book image not found.');
+      const bytes = await readZipEntry(file, 24 * 1024 * 1024);
+      res.setHeader('content-type', image.mediaType);
+      res.setHeader('content-length', String(bytes.length));
+      res.setHeader('content-security-policy', "default-src 'none'; sandbox");
+      res.setHeader('cache-control', 'private, max-age=86400');
+      res.end(bytes); return;
+    }
     if (method === 'PATCH' && route === '/api/prefs') {
       const input = await jsonBody(req);
       if (input.theme !== undefined && (typeof input.theme !== 'string' || !THEMES[input.theme])) throw new HttpError(400, 'Choose an available theme.');
@@ -184,7 +219,7 @@ export async function startWebServer(options: WebServerOptions = {}) {
       await writeFile(path.join(dir, 'raw.bin'), bytes);
       await writeContentCacheFile(dir, { effectiveUrl: source, requestUrl: source, title: path.parse(name).name });
       await upsertLibrary({ bookId: id, url: source, title: path.parse(name).name, format: extension.slice(1), sizeBytes: bytes.length });
-      documents.delete(id); coverCache.delete(id);
+      documents.delete(id); coverCache.delete(id); epubCache.delete(id);
       broadcast({ libraryChanged: true }); json(res, { bookId: id }); return;
     }
     const match = route.match(/^\/api\/books\/([\w-]+)(?:\/(cover|progress|lookup|lookup-online|farsi|explain|vocabulary))?$/);
@@ -205,7 +240,7 @@ export async function startWebServer(options: WebServerOptions = {}) {
       const doc = opened.doc;
       if (!action && method === 'GET') {
         const progress = await loadProgress(id);
-        json(res, { doc: { ...doc, meta: { title: doc.meta.title, author: doc.meta.author } }, fingerprint: opened.fingerprint,
+        json(res, { doc: publicDocument(doc), fingerprint: opened.fingerprint,
           progress: progress ? { ...progress, location: portableLocation(doc, progress.location), bookmarks: progress.bookmarks?.map(b => ({ ...b, ...portableLocation(doc, b) })) } : undefined }); return;
       }
       if (action === 'progress' && method === 'PUT') {
@@ -319,6 +354,41 @@ export async function startWebServer(options: WebServerOptions = {}) {
 function cookie(token: string, secure: boolean, age = 43_200): string {
   return `batreader=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${secure ? '; Secure' : ''}`;
 }
+
+function publicDocument(doc: ReaderDocument): ReaderDocument {
+  return {
+    ...doc,
+    meta: { title: doc.meta.title, author: doc.meta.author },
+    sections: doc.sections.map(section => ({
+      ...section,
+      ...(section.images ? { images: section.images.map(({ resource: _resource, ...image }) => image) } : {}),
+    })),
+  };
+}
+
+function isBookImageType(type: string): boolean {
+  return ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/avif', 'image/svg+xml'].includes(type);
+}
+
+function readZipEntry(file: JSZip.JSZipObject, limit: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    const stream = file.nodeStream();
+    let size = 0;
+    let settled = false;
+    stream.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        settled = true;
+        (stream as unknown as { destroy(): void }).destroy();
+        reject(new HttpError(413, 'This book image exceeds the 24 MB image limit.'));
+      } else chunks.push(chunk);
+    });
+    stream.on('error', error => { if (!settled) reject(error); });
+    stream.on('end', () => { if (!settled) resolve(Buffer.concat(chunks)); });
+  });
+}
+
 function json(res: ServerResponse, value: unknown, status = 200): void {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value));
 }

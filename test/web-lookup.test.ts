@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import JSZip from 'jszip';
+import { PNG } from 'pngjs';
 
 test('browser lookup responds locally first, then enriches English and Persian separately', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'batreader-web-lookup-'));
@@ -69,6 +71,58 @@ test('browser lookup responds locally first, then enriches English and Persian s
     assert.ok(remoteCalls.some(url => url.includes('abadis.ir')));
   } finally {
     globalThis.fetch = originalFetch;
+    await app?.close();
+    if (previous.state === undefined) delete process.env.BATREADER_STATE; else process.env.BATREADER_STATE = previous.state;
+    if (previous.cache === undefined) delete process.env.BATREADER_CACHE; else process.env.BATREADER_CACHE = previous.cache;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('browser serves EPUB figures through an authorized media endpoint', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'batreader-web-media-'));
+  const previous = { state: process.env.BATREADER_STATE, cache: process.env.BATREADER_CACHE };
+  process.env.BATREADER_STATE = path.join(home, 'state');
+  process.env.BATREADER_CACHE = path.join(home, 'cache');
+  let app: Awaited<ReturnType<typeof import('../src/web/server.js').startWebServer>> | undefined;
+  try {
+    const [{ importLocalBook }, server] = await Promise.all([import('../src/reader/import.js'), import('../src/web/server.js')]);
+    const zip = new JSZip();
+    zip.file('mimetype', 'application/epub+zip');
+    zip.file('META-INF/container.xml', '<container><rootfiles><rootfile full-path="OEBPS/book.opf"/></rootfiles></container>');
+    zip.file('OEBPS/book.opf', `<package><metadata><dc:title>Images</dc:title></metadata><manifest>
+      <item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/>
+      <item id="figure" href="images/figure.png" media-type="image/png"/>
+    </manifest><spine><itemref idref="chapter"/></spine></package>`);
+    const png = PNG.sync.write(Object.assign(new PNG({ width: 2, height: 2 }), { data: Buffer.from([
+      12, 34, 56, 255, 78, 90, 12, 255, 34, 56, 78, 255, 90, 12, 34, 255,
+    ]) }));
+    zip.file('OEBPS/images/figure.png', png);
+    zip.file('OEBPS/chapter.xhtml', '<html><body><p>Before.</p><figure><img src="images/figure.png" alt="A figure"/><figcaption>Figure caption</figcaption></figure><p>After.</p></body></html>');
+    const file = path.join(home, 'images.epub');
+    await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    const imported = await importLocalBook(file);
+    const bookId = imported.imported[0]!.bookId;
+    app = await server.startWebServer({ port: 0 });
+    const paired = await fetch(`${app.url}/api/pair`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: app.pairingCode }),
+    });
+    const cookie = paired.headers.get('set-cookie')!.split(';')[0]!;
+    const unauthorized = await fetch(`${app.url}/api/books/${bookId}/media/does-not-exist`);
+    assert.equal(unauthorized.status, 401);
+
+    const bookResponse = await fetch(`${app.url}/api/books/${bookId}`, { headers: { cookie } });
+    assert.equal(bookResponse.status, 200);
+    const book = await bookResponse.json() as { doc: { sections: Array<{ images?: Array<Record<string, unknown>> }> } };
+    const image = book.doc.sections[0]!.images![0]!;
+    assert.equal(image.alt, 'A figure');
+    assert.equal(image.caption, 'Figure caption');
+    assert.equal('resource' in image, false);
+
+    const media = await fetch(`${app.url}/api/books/${bookId}/media/${image.id}`, { headers: { cookie } });
+    assert.equal(media.status, 200);
+    assert.equal(media.headers.get('content-type'), 'image/png');
+    assert.deepEqual(Buffer.from(await media.arrayBuffer()), png);
+  } finally {
     await app?.close();
     if (previous.state === undefined) delete process.env.BATREADER_STATE; else process.env.BATREADER_STATE = previous.state;
     if (previous.cache === undefined) delete process.env.BATREADER_CACHE; else process.env.BATREADER_CACHE = previous.cache;

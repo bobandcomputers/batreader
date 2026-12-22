@@ -4,8 +4,9 @@
  */
 
 import JSZip from 'jszip';
+import { createHash } from 'node:crypto';
 import { parse } from 'node-html-parser';
-import type { ReaderDocument } from '../doc-model.js';
+import type { DocImage, ReaderDocument } from '../doc-model.js';
 import { stableIdFor } from '../doc-model.js';
 import { stripXhtml, decodeEntities } from '../../verify/epub.js';
 
@@ -22,12 +23,17 @@ export async function readEpubContent(bookId: string, bytes: Uint8Array): Promis
   const base = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1) : '';
 
   const manifest = new Map<string, string>();
+  const imageTypes = new Map<string, string>();
   let navHref: string | undefined;
   for (const m of opf.matchAll(/<item\b[^>]*>/g)) {
     const id = m[0].match(/\bid="([^"]+)"/)?.[1];
     const href = m[0].match(/\bhref="([^"]+)"/)?.[1];
     const media = m[0].match(/\bmedia-type="([^"]+)"/)?.[1];
-    if (id && href && media?.includes('html')) manifest.set(id, href);
+    if (id && href && media?.toLowerCase().includes('html')) manifest.set(id, href);
+    if (href && media?.toLowerCase().startsWith('image/')) {
+      const imageType = safeImageType(media, href);
+      if (imageType) imageTypes.set(joinPath(base, decodeHref(href)), imageType);
+    }
     // the epub3 nav document is declared by properties="nav" in the manifest —
     // its FILENAME is arbitrary (toc.xhtml, content-toc.xhtml, …)
     if (/\bnav\b/.test(m[0].match(/\bproperties="([^"]*)"/)?.[1] ?? '')) navHref = href;
@@ -92,13 +98,51 @@ export async function readEpubContent(bookId: string, bytes: Uint8Array): Promis
     const file = zip.files[entry.href];
     if (!file) continue;
     const xhtml = await file.async('string');
-    const text = stripXhtml(xhtml);
-    const blocks = text.split(/\n\s*\n+/).map(block => block.trim()).filter(Boolean);
+    const imageNodes = parse(xhtml).querySelectorAll('img, image');
+    const foundImages: DocImage[] = [];
+    let nodeIndex = 0;
+    const markedXhtml = xhtml.replace(/<(img|image)\b[^>]*>/gi, (tag) => {
+      const node = imageNodes[nodeIndex++];
+      if (!node) return tag;
+      const rawHref = node.getAttribute('src') ?? node.getAttribute('href') ?? node.getAttribute('xlink:href');
+      const resource = rawHref ? resolveImagePath(entry.href, rawHref) : undefined;
+      const mediaType = resource ? imageTypes.get(resource) ?? safeImageType('', resource) : undefined;
+      if (!resource || !mediaType || !zip.files[resource]) {
+        const alt = (node.getAttribute('alt') ?? node.getAttribute('aria-label') ?? '').trim();
+        return alt ? `</p><p>${escapeHtml(alt)}</p><p>` : tag;
+      }
+      const marker = `__BATREADER_IMAGE_${foundImages.length}__`;
+      const alt = (node.getAttribute('alt') ?? node.getAttribute('aria-label') ?? '').trim();
+      const width = positiveDimension(node.getAttribute('width'));
+      const height = positiveDimension(node.getAttribute('height'));
+      foundImages.push({
+        id: createHash('sha256').update(resource).digest('hex').slice(0, 32),
+        alt,
+        caption: figureCaption(node),
+        afterBlock: 0,
+        ...(width ? { width } : {}),
+        ...(height ? { height } : {}),
+        mediaType,
+        resource,
+      });
+      return `</p><p>${marker}</p><p>`;
+    });
+    const text = stripXhtml(markedXhtml.replace(/<figure\b[^>]*>([\s\S]*?)<\/figure>/gi, (_figure, contents: string) =>
+      `<figure>${/__BATREADER_IMAGE_\d+__/.test(contents) ? contents.replace(/<figcaption\b[^>]*>[\s\S]*?<\/figcaption>/gi, '') : contents}</figure>`));
+    const blocks: string[] = [];
+    const images: DocImage[] = [];
+    for (const part of text.split(/\n\s*\n+/).map(block => block.trim()).filter(Boolean)) {
+      const marker = part.match(/^__BATREADER_IMAGE_(\d+)__$/);
+      if (marker) {
+        const image = foundImages[Number(marker[1])];
+        if (image) { image.afterBlock = blocks.length; images.push(image); }
+      } else blocks.push(part);
+    }
     // Illustrated covers and title pages often have only an image description.
     if (!blocks.length) {
-      for (const image of parse(xhtml).querySelectorAll('img[alt]')) {
+      for (const image of imageNodes) {
         const alt = image.getAttribute('alt')?.trim();
-        if (alt) blocks.push(alt);
+        if (alt && !image.getAttribute('src') && !image.getAttribute('href') && !image.getAttribute('xlink:href')) blocks.push(alt);
       }
     }
     const heading = blocks[0]?.startsWith('## ') ? blocks[0].slice(3) : undefined;
@@ -110,16 +154,19 @@ export async function readEpubContent(bookId: string, bytes: Uint8Array): Promis
     if (number && subtitle && entry.title === `${number} ${subtitle}`) {
       sectionTitle = `${heading}\n${subtitle}`;
       blocks.splice(0, 2);
+      images.forEach(image => { image.afterBlock = Math.max(0, image.afterBlock - 2); });
     } else if (sectionTitle && blocks[0]?.replace(/^## /, '').replace(/\s+/g, ' ').toLowerCase() === sectionTitle.toLowerCase()) {
       blocks.shift();
+      images.forEach(image => { image.afterBlock = Math.max(0, image.afterBlock - 1); });
     }
-    if (!sectionTitle && !blocks.length) continue;
+    if (!sectionTitle && !blocks.length && !images.length) continue;
     if (sectionTitle) toc.push({ title: entry.title ?? sectionTitle, sectionIdx: sections.length });
     sections.push({
       stableId: stableIdFor(bookId, i, entry.href),
       kind: sectionTitle ? 'chapter' : 'implicit',
       title: sectionTitle,
       blocks,
+      ...(images.length ? { images } : {}),
       page: undefined,
     });
   }
@@ -130,6 +177,48 @@ export async function readEpubContent(bookId: string, bytes: Uint8Array): Promis
     sections,
     warnings: sections.length === 0 ? ['epub parsed but no readable sections found'] : [],
   };
+}
+
+function decodeHref(href: string): string {
+  try { return decodeURIComponent(href.split(/[?#]/, 1)[0]!); }
+  catch { return href.split(/[?#]/, 1)[0]!; }
+}
+
+function resolveImagePath(chapterHref: string, rawHref: string): string | undefined {
+  const href = decodeHref(rawHref.trim());
+  if (!href || href.startsWith('/') || href.startsWith('\\') || /^(?:[a-z]+:|\/\/)/i.test(href)) return;
+  const base = chapterHref.includes('/') ? chapterHref.slice(0, chapterHref.lastIndexOf('/') + 1) : '';
+  const resource = joinPath(base, href);
+  return resource && !resource.includes('\\') ? resource : undefined;
+}
+
+function safeImageType(mediaType: string, href: string): string | undefined {
+  const type = mediaType.toLowerCase().split(';', 1)[0]!.trim();
+  const extension = href.toLowerCase().split(/[?#]/, 1)[0]!.split('.').pop();
+  const inferred = ({ jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', svg: 'image/svg+xml' } as Record<string, string>)[extension ?? ''];
+  const resolved = type.startsWith('image/') ? type : inferred;
+  return resolved && ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/avif', 'image/svg+xml'].includes(resolved) ? resolved : undefined;
+}
+
+function positiveDimension(value: string | undefined): number | undefined {
+  const n = Number(value?.replace(/px$/i, ''));
+  return Number.isFinite(n) && n > 0 && n <= 20_000 ? Math.round(n) : undefined;
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function figureCaption(node: any): string | undefined {
+  let parent = node.parentNode;
+  while (parent) {
+    if (String(parent.tagName ?? '').toLowerCase() === 'figure') {
+      const caption = parent.querySelector('figcaption')?.text.replace(/\s+/g, ' ').trim();
+      return caption || undefined;
+    }
+    parent = parent.parentNode;
+  }
+  return undefined;
 }
 
 function normalizeHref(h: string): string {

@@ -4,9 +4,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
+import { PNG } from 'pngjs';
 import { readEpubContent } from '../src/reader/formats/epub-reader.js';
-import { layoutSection, wrapText } from '../src/reader/layout.js';
+import { imageLayoutId, layoutSection, wrapText } from '../src/reader/layout.js';
 import { openForReading } from '../src/reader/open.js';
+import { lineForAnchor } from '../src/reader/position.js';
 import { loadProgress } from '../src/reader/persistence.js';
 import { visualWidth } from '../src/util/text.js';
 
@@ -37,7 +39,7 @@ describe('reader core', () => {
     assert.ok(doc.sections[1].blocks.join(' ').includes('Beta'));
   });
 
-  test('EPUB keeps illustrated pages and shows a split chapter heading once, with its own contents label', async () => {
+test('EPUB keeps illustrated pages and shows a split chapter heading once, with its own contents label', async () => {
     const zip = await JSZip.loadAsync(await makeEpub());
     const head = '<head><title>Test Book</title><style>p { color: black; }</style></head>';
     zip.file('OEBPS/nav.xhtml', `<nav epub:type="toc"><a href="chapter1.xhtml">Cover</a>
@@ -101,6 +103,34 @@ describe('reader core', () => {
     assert.equal(rec?.location.sectionIdx, 2);
     assert.equal(rec?.location.lineOff, 5);
   });
+});
+
+test('EPUB inline figures keep their reading order, caption, alt text, dimensions, and a non-public asset path', async () => {
+  const zip = await JSZip.loadAsync(await makeEpub());
+  const opf = await zip.file('OEBPS/content.opf')!.async('string');
+  zip.file('OEBPS/content.opf', opf.replace('</manifest>', '<item id="chart" href="images/chart.png" media-type="image/png"/></manifest>'));
+  zip.file('OEBPS/images/chart.png', PNG.sync.write(Object.assign(new PNG({ width: 4, height: 3 }), { data: Buffer.alloc(4 * 3 * 4, 255) })));
+  zip.file('OEBPS/chapter1.xhtml', `<html><body><h1>Chapter One</h1>
+    <p>Before the figure.</p><figure><img src="images/chart.png" alt="A chart of rising values" width="400" height="300"/><figcaption>Figure 1. Values by year</figcaption></figure>
+    <p>After the figure.</p><figure><img src="https://example.invalid/remote.png" alt="Remote figure description"/><figcaption>Remote figure caption</figcaption></figure></body></html>`);
+
+  const doc = await readEpubContent('with-image', await zip.generateAsync({ type: 'uint8array' }));
+  const section = doc.sections[0]!;
+  assert.deepEqual(section.blocks, ['Before the figure.', 'After the figure.', 'Remote figure description', 'Remote figure caption']);
+  assert.equal(section.images?.length, 1);
+  const image = section.images![0]!;
+  assert.equal(image.afterBlock, 1);
+  assert.equal(image.alt, 'A chart of rising values');
+  assert.equal(image.caption, 'Figure 1. Values by year');
+  assert.equal(image.width, 400);
+  assert.equal(image.height, 300);
+  assert.equal(image.resource, 'OEBPS/images/chart.png');
+  assert.match(image.id, /^[a-f\d]{32}$/);
+  const lines = layoutSection(section, 40);
+  const imageAt = lines.findIndex(line => imageLayoutId(line)?.id === image.id);
+  assert.ok(imageAt > lines.findIndex(line => line.includes('Before the figure.')));
+  assert.ok(imageAt < lines.findIndex(line => line.includes('After the figure.')));
+  assert.ok(lineForAnchor(section, 40, { block: 1, offset: 0 }) > imageAt, 'saved text positions after the figure remain after it on re-open');
 });
 
 test('opening another book at the same width cannot reuse the previous book’s page', () => {

@@ -5,6 +5,9 @@
  */
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Worker } from 'node:worker_threads';
+import path from 'node:path';
+import chalk from 'chalk';
 import { Box, Text, useInput, useIsScreenReaderEnabled, useWindowSize, type Key } from 'ink';
 import { stripVTControlCharacters } from 'node:util';
 import { randomUUID } from 'node:crypto';
@@ -12,7 +15,7 @@ import sliceAnsi from 'slice-ansi';
 import { tail, truncVisual, visualWidth } from '../util/text.js';
 import type { ReaderDocument, DocSection } from '../reader/doc-model.js';
 import { stableIdFor } from '../reader/doc-model.js';
-import { layoutSection, wrapText } from '../reader/layout.js';
+import { imageFrameRows, imageLayoutId, layoutSection, wrapText } from '../reader/layout.js';
 import { findMatches, type BookMatch } from '../reader/search.js';
 import { loadConfig } from '../config.js';
 import { THEMES, getThemeName, setActiveTheme, themeNamesGrouped, currentBg } from './theme.js';
@@ -40,6 +43,8 @@ import { t } from './theme.js';
 import { loadProgress, saveProgress, readingPercent, ProgressConflict, type ProgressRecord, type Bookmark, type ProgressLocation, type SectionProgress } from '../reader/persistence.js';
 import { anchorForLine, lineForAnchor } from '../reader/position.js';
 import { readingStats } from '../reader/reading-stats.js';
+import { cacheDir } from '../paths.js';
+import { terminalImageRows } from './terminal-image.js';
 
 export interface ReaderProps {
   doc: ReaderDocument;
@@ -90,6 +95,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
   const [fontList, setFontList] = useState<RankedFont[] | null | undefined>(undefined); // undefined = not loaded
   const [fontPt, setFontPt] = useState<number | undefined>(undefined);
   const [ocrDoc, setOcrDoc] = useState<ReaderDocument | null>(null);
+  const [terminalImages, setTerminalImages] = useState<Map<string, string[]>>(() => new Map());
   const [ocrState, setOcrState] = useState<OcrState>('idle');
   const [rsvp, setRsvp] = useState<{ secIdx: number; tokens: RsvpToken[]; i: number; playing: boolean; textWidth: number } | null>(null);
   const [wpm, setWpm] = useState(400);
@@ -123,6 +129,25 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
     entry.sectionIdx <= secIdx && secIdx < (doc.toc[i + 1]?.sectionIdx ?? sections.length));
   const lines = useMemo(() => (sec ? layoutSection(sec, sourceWidth) : []), [sec, sourceWidth]);
   const firstLine = Math.min(lineOff, Math.max(0, lines.length - page));
+
+  useEffect(() => {
+    const images = sec?.images ?? [];
+    setTerminalImages(new Map());
+    if (!images.length || chalk.level < 1 || screenReader) return;
+    const width = Math.max(1, Math.min(sourceWidth, 72));
+    const workerImages = images.map(image => ({ ...image, rows: imageFrameRows(image, sourceWidth) }));
+    const workerFile = import.meta.url.endsWith('.ts') ? 'media-worker.ts' : 'media-worker.js';
+    const worker = new Worker(new URL(`../reader/${workerFile}`, import.meta.url), {
+      workerData: { directory: path.join(cacheDir(), 'content'), bookId: doc.bookId, width, images: workerImages },
+    });
+    const loaded = new Map<string, string[]>();
+    worker.on('message', (result: { id: string; width: number; height: number; data: Uint8Array }) => {
+      loaded.set(result.id, terminalImageRows(result.data, result.width, result.height));
+      setTerminalImages(new Map(loaded));
+    });
+    worker.on('error', () => undefined);
+    return () => { worker.removeAllListeners('message'); void worker.terminate(); };
+  }, [doc.bookId, sec, sourceWidth, screenReader]);
 
   useEffect(() => {
     if (!notice) return;
@@ -714,6 +739,16 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
   }
 
   function renderLine(line: string, absLine: number): string {
+    const imageLine = imageLayoutId(line);
+    if (imageLine) {
+      const image = sec?.images?.find(item => item.id === imageLine.id);
+      if (imageLine.row === -1) return image?.caption ? t.dim(truncVisual(image.caption, sourceWidth)) : '';
+      const art = terminalImages.get(imageLine.id)?.[imageLine.row];
+      if (art) return art;
+      if (imageLine.row === 0) return t.secondary(truncVisual(`Image: ${image?.alt || image?.caption || 'Illustration'}`, sourceWidth));
+      if (imageLine.row === 1) return t.dim('Image preview unavailable in this terminal.');
+      return '';
+    }
     const heading = line.startsWith('## ');
     const display = heading ? line.slice(3) : line;
     const style = !heading ? t.text : absLine === 0 ? t.label : t.heading;
@@ -1056,6 +1091,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
         stableId: stableIdFor(doc.bookId, i, `ocr${s.page}`),
         kind: 'implicit' as const,
         blocks: s.blocks,
+        images: doc.sections.flatMap(section => section.images ?? []).filter(image => image.page === s.page),
         page: s.page,
       }));
       setOcrDoc({ ...doc, sections: ocrSections, needsOcr: false, warnings: [...doc.warnings, ...warnings, 'OCR text may contain errors.'] });

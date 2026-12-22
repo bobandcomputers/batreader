@@ -24,6 +24,10 @@ async function pdfjsLib(): Promise<any> {
   const req = createRequire(import.meta.url);
   pdfjs = req('pdf-parse/lib/pdf.js/v1.10.100/build/pdf.js');
   pdfjs.disableWorker = true;
+  // pdf.js 1.10 reads defaults from its exported PDFJS namespace. The
+  // pdf-parse wrapper sets this namespace value before opening a document;
+  // keep the direct per-page reader on the same worker-free path.
+  if (pdfjs.PDFJS) pdfjs.PDFJS.disableWorker = true;
   return pdfjs;
 }
 
@@ -52,6 +56,8 @@ export interface PdfPages {
   count: number;
   /** Extracted text per page, 0-based index = page − 1. */
   pages: string[];
+  /** Intrinsic page dimensions in PDF points, aligned with pages. */
+  sizes: Array<{ width: number; height: number }>;
   title?: string;
   author?: string;
 }
@@ -68,8 +74,12 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
   const doc = await pdfjsDoc(body);
   try {
     const pages: string[] = [];
+    const sizes: Array<{ width: number; height: number }> = [];
     for (let i = 1; i <= doc.numPages; i++) {
       const page = await doc.getPage(i);
+      const view = page.view as number[] | undefined;
+      const width = view ? Math.abs(view[2]! - view[0]!) : 612;
+      const height = view ? Math.abs(view[3]! - view[1]!) : 792;
       const tc = await page.getTextContent({ normalizeWhitespace: false, disableCombineTextItems: false });
       // line assembly identical to pdf-parse's render_page: items sharing a
       // baseline y continue the line, a new y starts one
@@ -82,6 +92,7 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
         lastY = y;
       }
       pages.push(text);
+      sizes.push({ width, height });
       page.cleanup?.();
     }
     const meta = await doc.getMetadata().catch(() => null);
@@ -90,6 +101,7 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
     return {
       count: doc.numPages,
       pages,
+      sizes,
       title: clean((meta as any)?.info?.Title),
       author: clean((meta as any)?.info?.Author),
     };
