@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
 import JSZip from 'jszip';
+import jpeg from 'jpeg-js';
 import { PNG } from 'pngjs';
 import { readEpubContent } from '../src/reader/formats/epub-reader.js';
 import { imageLayoutId, layoutSection, wrapText } from '../src/reader/layout.js';
@@ -59,6 +60,31 @@ function makePdfWithImage(): Uint8Array {
     Buffer.from(`<< /Length ${Buffer.byteLength(text + content)} >>\nstream\n${text}${content}endstream`),
     Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
     Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${image.length} >>\nstream\n`), image, Buffer.from('\nendstream')]),
+  ];
+  let pdf = Buffer.from('%PDF-1.4\n');
+  const offsets = [0];
+  for (let i = 0; i < objects.length; i++) {
+    offsets.push(pdf.length);
+    pdf = Buffer.concat([pdf, Buffer.from(`${i + 1} 0 obj\n`), objects[i]!, Buffer.from('\nendobj\n')]);
+  }
+  const xref = pdf.length;
+  let tail = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) tail += `${String(offset).padStart(10, '0')} 00000 n \n`;
+  tail += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return new Uint8Array(Buffer.concat([pdf, Buffer.from(tail)]));
+}
+
+function makePdfWithJpeg(): Uint8Array {
+  const text = 'BT\n/F1 18 Tf\n20 100 Td\n(JPEG words) Tj\nET\n';
+  const content = 'q\n1 0 0 1 20 20 cm\n/Im1 Do\nQ\n';
+  const jpegBytes = jpeg.encode({ data: Buffer.from([255, 0, 0, 255]), width: 1, height: 1 }, 90).data;
+  const objects = [
+    Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+    Buffer.from('<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
+    Buffer.from('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 4 0 R >>'),
+    Buffer.from(`<< /Length ${Buffer.byteLength(text + content)} >>\nstream\n${text}${content}endstream`),
+    Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+    Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`), jpegBytes, Buffer.from('\nendstream')]),
   ];
   let pdf = Buffer.from('%PDF-1.4\n');
   const offsets = [0];
@@ -194,6 +220,11 @@ test('PDF sections keep body text as text and extract embedded images separately
     id: 'pdf-1-image-0', alt: 'Illustration on page 1', afterBlock: 1,
     width: 1, height: 1, mediaType: 'image/png', resource: 'pdf-images/pdf-1-image-0.png', page: 1,
   });
+
+  const withJpeg = await openForReading('pdf-embedded-jpeg', 'fixture.pdf', { rawOverride: makePdfWithJpeg() });
+  assert.deepEqual(withJpeg.doc.sections[0]!.blocks, ['JPEG words']);
+  assert.equal(withJpeg.doc.sections[0]!.images?.length, 1);
+  assert.equal(withJpeg.doc.sections[0]!.images?.[0]?.mediaType, 'image/png');
 });
 
 test('opening another book at the same width cannot reuse the previous book’s page', () => {

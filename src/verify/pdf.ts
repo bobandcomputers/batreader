@@ -22,6 +22,7 @@ let pdfjs: any = null;
 async function pdfjsLib(): Promise<any> {
   if (pdfjs) return pdfjs;
   const req = createRequire(import.meta.url);
+  installNodeJpegImage(req);
   pdfjs = req('pdf-parse/lib/pdf.js/v1.10.100/build/pdf.js');
   pdfjs.disableWorker = true;
   // pdf.js 1.10 reads defaults from its exported PDFJS namespace. The
@@ -29,6 +30,35 @@ async function pdfjsLib(): Promise<any> {
   // keep the direct per-page reader on the same worker-free path.
   if (pdfjs.PDFJS) pdfjs.PDFJS.disableWorker = true;
   return pdfjs;
+}
+
+function installNodeJpegImage(req: NodeRequire): void {
+  if (typeof (globalThis as typeof globalThis & { Image?: unknown }).Image !== 'undefined') return;
+  const jpeg = req('jpeg-js') as { decode(data: Uint8Array, options?: { maxResolutionInMP?: number; maxMemoryUsageInMB?: number }): { width: number; height: number; data: Uint8Array } };
+  class NodeJpegImage {
+    width = 0;
+    height = 0;
+    data = new Uint8Array();
+    onload: () => void = () => undefined;
+    onerror: (error?: unknown) => void = () => undefined;
+
+    set src(value: string) {
+      void (async () => {
+        try {
+          const response = await fetch(value);
+          if (!response.ok) throw new Error(`JPEG resource returned ${response.status}`);
+          const decoded = jpeg.decode(new Uint8Array(await response.arrayBuffer()), { maxResolutionInMP: 12, maxMemoryUsageInMB: 192 });
+          this.width = decoded.width;
+          this.height = decoded.height;
+          this.data = new Uint8Array(decoded.data);
+          this.onload();
+        } catch (error) {
+          this.onerror(error);
+        }
+      })();
+    }
+  }
+  (globalThis as typeof globalThis & { Image?: unknown }).Image = NodeJpegImage;
 }
 
 async function pdfjsDoc(body: Uint8Array): Promise<any> {
@@ -44,6 +74,7 @@ export async function validatePdfContent(body: Uint8Array): Promise<PdfValidatio
   if (!head.startsWith(PDF_HEADER)) return { ok: false, pages: 0, words: 0, warnings: ['bad header'] };
 
   // pdf-parse buffers the whole file; bounded download caps already applied upstream.
+  await pdfjsLib();
   const buf = Buffer.from(body);
   const mod = await import('pdf-parse/lib/pdf-parse.js');
   const parsed = await (mod.default as (b: Buffer, opts?: unknown) => Promise<{ numpages: number; text: string }>)(buf, {});
