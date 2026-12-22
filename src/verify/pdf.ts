@@ -28,7 +28,15 @@ async function pdfjsLib(): Promise<any> {
   // pdf.js 1.10 reads defaults from its exported PDFJS namespace. The
   // pdf-parse wrapper sets this namespace value before opening a document;
   // keep the direct per-page reader on the same worker-free path.
-  if (pdfjs.PDFJS) pdfjs.PDFJS.disableWorker = true;
+  if (pdfjs.PDFJS) {
+    pdfjs.PDFJS.disableWorker = true;
+    // The Node reader has no document/style tree. Embedded fonts are still
+    // usable for text extraction without injecting @font-face rules.
+    pdfjs.PDFJS.disableFontFace = true;
+    // Unsupported optional color metadata is recoverable and can otherwise
+    // flood the host terminal while the text layer is being extracted.
+    pdfjs.PDFJS.verbosity = pdfjs.PDFJS.VERBOSITY_LEVELS?.errors ?? 0;
+  }
   return pdfjs;
 }
 
