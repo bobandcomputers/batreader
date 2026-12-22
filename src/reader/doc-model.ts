@@ -30,7 +30,7 @@ export interface DocImage {
   width?: number;
   height?: number;
   mediaType: string;
-  /** EPUB-internal path. Stripped from the document sent to browser clients. */
+  /** Internal EPUB or extracted-PDF asset path. Stripped from browser JSON. */
   resource?: string;
   /** PDF page number, 1-based. */
   page?: number;

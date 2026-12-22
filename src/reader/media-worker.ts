@@ -1,13 +1,9 @@
-import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { tmpdir } from 'node:os';
-import { promisify } from 'node:util';
 import { parentPort, workerData } from 'node:worker_threads';
 import JSZip from 'jszip';
 import { PNG } from 'pngjs';
 
-const run = promisify(execFile);
 interface Image { width: number; height: number; data: Uint8Array }
 interface MediaRequest {
   directory: string;
@@ -35,24 +31,14 @@ async function bounded(file: JSZip.JSZipObject, limit: number): Promise<Buffer> 
   });
 }
 
-async function pdfPage(source: string, page: number): Promise<Buffer> {
-  const dir = await mkdtemp(path.join(tmpdir(), 'batreader-page-'));
-  const prefix = path.join(dir, 'page');
-  try {
-    await run('pdftoppm', ['-f', String(page), '-l', String(page), '-singlefile', '-scale-to', '1200', '-png', source, prefix],
-      { timeout: 15_000, maxBuffer: 1024 * 1024, windowsHide: true });
-    return await readFile(`${prefix}.png`);
-  } finally { await rm(dir, { recursive: true, force: true }); }
-}
-
 async function decode(request: MediaRequest, image: MediaRequest['images'][number], zip: JSZip | undefined): Promise<Image | undefined> {
   let bytes: Buffer;
-  if (image.resource) {
+  if (image.resource?.startsWith('pdf-images/')) {
+    bytes = await readFile(path.join(request.directory, request.bookId, image.resource));
+  } else if (image.resource) {
     const file = zip?.files[image.resource];
     if (!file || file.dir) return;
     bytes = await bounded(file, 24 * 1024 * 1024);
-  } else if (image.page) {
-    bytes = await pdfPage(path.join(request.directory, request.bookId, 'raw.bin'), image.page);
   } else return;
 
   if (bytes.length > 24 && bytes.toString('ascii', 1, 4) === 'PNG') {
@@ -95,7 +81,7 @@ function fit(image: Image, width: number, rows: number): Uint8Array {
 
 const request = workerData as MediaRequest;
 let zip: JSZip | undefined;
-if (request.images.some(image => image.resource)) {
+if (request.images.some(image => image.resource && !image.resource.startsWith('pdf-images/'))) {
   try { zip = await JSZip.loadAsync(await readFile(path.join(request.directory, request.bookId, 'raw.bin'))); }
   catch { /* the text fallback remains available when the saved archive is missing */ }
 }

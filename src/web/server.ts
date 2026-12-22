@@ -116,7 +116,7 @@ export async function startWebServer(options: WebServerOptions = {}) {
     const url = new URL(req.url ?? '/', `${tls ? 'https' : 'http'}://${host}`);
     const route = url.pathname;
     const method = req.method ?? 'GET';
-    if (method === 'GET' && ['/', '/app.js', '/app.css', '/pdf.js', '/pdf.worker.js', '/favicon.ico'].includes(route)) {
+    if (method === 'GET' && ['/', '/app.js', '/app.css', '/favicon.ico'].includes(route)) {
       if (route === '/favicon.ico') { res.writeHead(204).end(); return; }
       const name = route === '/' ? 'index.html' : route.slice(1);
       res.setHeader('content-type', name.endsWith('.html') ? 'text/html; charset=utf-8' : name.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8');
@@ -166,26 +166,25 @@ export async function startWebServer(options: WebServerOptions = {}) {
         lastOpenedAt: e.lastOpenedAt, progress: progress[e.bookId], cover: ['epub', 'pdf'].includes(e.format),
       }))); return;
     }
-    const sourceMatch = route.match(/^\/api\/books\/([\w-]+)\/source$/);
-    if (method === 'GET' && sourceMatch) {
-      const [, id] = sourceMatch;
-      const opened = await book(id!);
-      if (opened.doc.format !== 'pdf') throw new HttpError(404, 'This book has no PDF source.');
-      const data = await readFile(path.join(cacheDir(), 'content', id!, 'raw.bin'));
-      res.setHeader('content-type', 'application/pdf');
-      res.setHeader('content-length', String(data.length));
-      res.setHeader('cache-control', 'private, max-age=3600');
-      res.end(data); return;
-    }
     const mediaMatch = route.match(/^\/api\/books\/([\w-]+)\/media\/([\w-]+)$/);
     if (method === 'GET' && mediaMatch) {
       const [, id, assetId] = mediaMatch;
       const opened = await book(id!);
       const image = opened.doc.sections.flatMap(section => section.images ?? []).find(item => item.id === assetId);
       if (!image?.resource || !isBookImageType(image.mediaType)) throw new HttpError(404, 'Book image not found.');
+      const contentDir = path.join(cacheDir(), 'content', id!);
+      if (image.resource.startsWith('pdf-images/')) {
+        const relative = path.posix.normalize(image.resource);
+        if (relative !== image.resource || relative.startsWith('../')) throw new HttpError(404, 'Book image not found.');
+        const bytes = await readFile(path.join(contentDir, relative));
+        res.setHeader('content-type', image.mediaType);
+        res.setHeader('content-length', String(bytes.length));
+        res.setHeader('cache-control', 'private, max-age=86400');
+        res.end(bytes); return;
+      }
       let archive = epubCache.get(id!);
       if (!archive) {
-        archive = JSZip.loadAsync(await readFile(path.join(cacheDir(), 'content', id!, 'raw.bin')));
+        archive = JSZip.loadAsync(await readFile(path.join(contentDir, 'raw.bin')));
         epubCache.set(id!, archive);
       }
       const zip = await archive;

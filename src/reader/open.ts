@@ -11,6 +11,7 @@ import { sha256Hex } from '../util/hash.js';
 import { cacheDir, ensureDir } from '../paths.js';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { PNG } from 'pngjs';
 import type { DocImage, ReaderDocument } from './doc-model.js';
 import { stableIdFor } from './doc-model.js';
 import { extractHtml } from '../content/extract.js';
@@ -141,24 +142,31 @@ async function buildDocument(
     // edges); chapter jumps stay page-accurate via pageToSection.
     const perChunk = Math.max(1, Math.min(10, Math.ceil(pdf.pages.length / 200)));
     const chunks: Array<{ blocks: string[]; images: DocImage[]; pages: string[]; firstPage: number; lastPage: number }> = [];
+    const pdfImageDir = await ensureDir(path.join(cacheDir(), 'content', bookId, 'pdf-images'));
     for (let i = 0; i < pdf.pages.length; i += perChunk) {
       const pageTexts = pdf.pages.slice(i, i + perChunk);
       const blocks: string[] = [];
       const images: DocImage[] = [];
       for (let pageOffset = 0; pageOffset < pageTexts.length; pageOffset++) {
         const pageNumber = i + pageOffset + 1;
-        const size = pdf.sizes[pageNumber - 1];
-        images.push({
-          id: `pdf-${pageNumber}`,
-          alt: `Page ${pageNumber} of the PDF`,
-          caption: `Page ${pageNumber}`,
-          afterBlock: blocks.length,
-          width: size?.width ?? 612,
-          height: size?.height ?? 792,
-          mediaType: 'application/pdf',
-          page: pageNumber,
-        });
         blocks.push(...pageTexts[pageOffset]!.split(/\n{2,}/).map(b => b.replace(/[ \t]+/g, ' ').trim()).filter(b => b.length > 1));
+        for (let imageIndex = 0; imageIndex < (pdf.images[pageNumber - 1]?.length ?? 0); imageIndex++) {
+          const image = pdf.images[pageNumber - 1]![imageIndex]!;
+          const id = `pdf-${pageNumber}-image-${imageIndex}`;
+          const png = new PNG({ width: image.width, height: image.height });
+          png.data.set(image.data);
+          await writeFile(path.join(pdfImageDir, `${id}.png`), PNG.sync.write(png));
+          images.push({
+            id,
+            alt: `Illustration on page ${pageNumber}`,
+            afterBlock: blocks.length,
+            width: image.width,
+            height: image.height,
+            mediaType: 'image/png',
+            resource: `pdf-images/${id}.png`,
+            page: pageNumber,
+          });
+        }
       }
       chunks.push({
         blocks,

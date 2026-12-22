@@ -3,8 +3,34 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { deflateSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { PNG } from 'pngjs';
+
+function makePdfWithImage(): Buffer {
+  const text = 'BT\n/F1 18 Tf\n20 100 Td\n(PDF words) Tj\nET\n';
+  const content = 'q\n1 0 0 1 20 20 cm\n/Im1 Do\nQ\n';
+  const image = deflateSync(Buffer.from([255, 0, 0]));
+  const objects = [
+    Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+    Buffer.from('<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
+    Buffer.from('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 4 0 R >>'),
+    Buffer.from(`<< /Length ${Buffer.byteLength(text + content)} >>\nstream\n${text}${content}endstream`),
+    Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+    Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${image.length} >>\nstream\n`), image, Buffer.from('\nendstream')]),
+  ];
+  let pdf = Buffer.from('%PDF-1.4\n');
+  const offsets = [0];
+  for (let i = 0; i < objects.length; i++) {
+    offsets.push(pdf.length);
+    pdf = Buffer.concat([pdf, Buffer.from(`${i + 1} 0 obj\n`), objects[i]!, Buffer.from('\nendobj\n')]);
+  }
+  const xref = pdf.length;
+  let tail = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) tail += `${String(offset).padStart(10, '0')} 00000 n \n`;
+  tail += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.concat([pdf, Buffer.from(tail)]);
+}
 
 test('browser lookup responds locally first, then enriches English and Persian separately', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'batreader-web-lookup-'));
@@ -122,6 +148,42 @@ test('browser serves EPUB figures through an authorized media endpoint', async (
     assert.equal(media.status, 200);
     assert.equal(media.headers.get('content-type'), 'image/png');
     assert.deepEqual(Buffer.from(await media.arrayBuffer()), png);
+  } finally {
+    await app?.close();
+    if (previous.state === undefined) delete process.env.BATREADER_STATE; else process.env.BATREADER_STATE = previous.state;
+    if (previous.cache === undefined) delete process.env.BATREADER_CACHE; else process.env.BATREADER_CACHE = previous.cache;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('browser keeps PDF body text and embedded images as separate resources', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'batreader-web-pdf-media-'));
+  const previous = { state: process.env.BATREADER_STATE, cache: process.env.BATREADER_CACHE };
+  process.env.BATREADER_STATE = path.join(home, 'state');
+  process.env.BATREADER_CACHE = path.join(home, 'cache');
+  let app: Awaited<ReturnType<typeof import('../src/web/server.js').startWebServer>> | undefined;
+  try {
+    const [{ importLocalBook }, server] = await Promise.all([import('../src/reader/import.js'), import('../src/web/server.js')]);
+    const file = path.join(home, 'images.pdf');
+    await writeFile(file, makePdfWithImage());
+    const bookId = (await importLocalBook(file)).imported[0]!.bookId;
+    app = await server.startWebServer({ port: 0 });
+    const paired = await fetch(`${app.url}/api/pair`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: app.pairingCode }),
+    });
+    const cookie = paired.headers.get('set-cookie')!.split(';')[0]!;
+    const response = await fetch(`${app.url}/api/books/${bookId}`, { headers: { cookie } });
+    assert.equal(response.status, 200);
+    const payload = await response.json() as { doc: { sections: Array<{ blocks: string[]; images?: Array<{ id: string; mediaType: string; resource?: string }> }> } };
+    const section = payload.doc.sections[0]!;
+    assert.deepEqual(section.blocks, ['PDF words']);
+    assert.equal(section.images?.length, 1);
+    assert.equal(section.images![0]!.mediaType, 'image/png');
+    assert.equal('resource' in section.images![0]!, false);
+    const media = await fetch(`${app.url}/api/books/${bookId}/media/${section.images![0]!.id}`, { headers: { cookie } });
+    assert.equal(media.status, 200);
+    assert.equal(media.headers.get('content-type'), 'image/png');
+    assert.ok((await media.arrayBuffer()).byteLength > 0);
   } finally {
     await app?.close();
     if (previous.state === undefined) delete process.env.BATREADER_STATE; else process.env.BATREADER_STATE = previous.state;

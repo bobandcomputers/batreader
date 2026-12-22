@@ -61,8 +61,17 @@ export interface PdfPages {
   pages: string[];
   /** Intrinsic page dimensions in PDF points, aligned with pages. */
   sizes: Array<{ width: number; height: number }>;
+  /** Embedded raster images in operator order, aligned with pages. */
+  images: PdfImage[][];
   title?: string;
   author?: string;
+}
+
+export interface PdfImage {
+  width: number;
+  height: number;
+  /** Normalized RGBA pixels, row-major. */
+  data: Uint8Array;
 }
 
 /**
@@ -78,6 +87,7 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
   try {
     const pages: string[] = [];
     const sizes: Array<{ width: number; height: number }> = [];
+    const images: PdfImage[][] = [];
     for (let i = 1; i <= doc.numPages; i++) {
       const page = await doc.getPage(i);
       const view = page.view as number[] | undefined;
@@ -96,6 +106,7 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
       }
       pages.push(text);
       sizes.push({ width, height });
+      images.push(await extractPdfImages(page, pdfjs));
       page.cleanup?.();
     }
     const meta = await doc.getMetadata().catch(() => null);
@@ -105,12 +116,70 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
       count: doc.numPages,
       pages,
       sizes,
+      images,
       title: clean((meta as any)?.info?.Title),
       author: clean((meta as any)?.info?.Author),
     };
   } finally {
     doc.destroy?.();
   }
+}
+
+async function extractPdfImages(page: any, lib: any): Promise<PdfImage[]> {
+  const ops = await page.getOperatorList?.().catch(() => null);
+  if (!ops) return [];
+  const imageOps = new Set([lib.OPS.paintImageXObject, lib.OPS.paintJpegXObject, lib.OPS.paintImageXObjectRepeat]);
+  const images: PdfImage[] = [];
+  let pixels = 0;
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    if (!imageOps.has(ops.fnArray[i])) continue;
+    const id = ops.argsArray[i]?.[0];
+    if (typeof id !== 'string') continue;
+    const object = await new Promise<any>(resolve => page.objs.get(id, resolve));
+    const image = normalizePdfImage(object);
+    if (!image || pixels + image.width * image.height > 48_000_000) continue;
+    images.push(image);
+    pixels += image.width * image.height;
+  }
+  return images;
+}
+
+function normalizePdfImage(object: any): PdfImage | undefined {
+  const width = Number(object?.width);
+  const height = Number(object?.height);
+  const raw = object?.data;
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 || width * height > 12_000_000 || !raw) return;
+  const source = raw instanceof Uint8Array
+    ? raw
+    : raw.buffer instanceof ArrayBuffer
+      ? new Uint8Array(raw.buffer, raw.byteOffset ?? 0, raw.byteLength)
+      : undefined;
+  if (!source) return;
+  const count = width * height;
+  const rgba = new Uint8Array(count * 4);
+  const kind = Number(object.kind);
+  if (kind === 3 || source.length === count * 4) {
+    if (source.length < count * 4) return;
+    rgba.set(source.subarray(0, count * 4));
+  } else if (kind === 2 || source.length === count * 3) {
+    if (source.length < count * 3) return;
+    for (let i = 0; i < count; i++) {
+      rgba[i * 4] = source[i * 3]!;
+      rgba[i * 4 + 1] = source[i * 3 + 1]!;
+      rgba[i * 4 + 2] = source[i * 3 + 2]!;
+      rgba[i * 4 + 3] = 255;
+    }
+  } else if (kind === 1 || source.length === count || source.length === Math.ceil(count / 8)) {
+    const packed = source.length === Math.ceil(count / 8) && source.length !== count;
+    for (let i = 0; i < count; i++) {
+      const value = packed ? ((source[i >> 3]! >> (7 - (i & 7))) & 1) * 255 : source[i]!;
+      rgba[i * 4] = value;
+      rgba[i * 4 + 1] = value;
+      rgba[i * 4 + 2] = value;
+      rgba[i * 4 + 3] = 255;
+    }
+  } else return;
+  return { width, height, data: rgba };
 }
 
 export interface PdfOutlineEntry {

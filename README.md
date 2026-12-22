@@ -54,7 +54,7 @@ You can read offline, search a book and bookmark passages.
 
 ![Chapter V of The Time Machine in the light theme, with the chapter list and reading progress on the left](docs/screenshots/reader.png)
 
-Figures and diagrams stay in the reading flow. EPUB images include their captions and accessible descriptions, and PDF pages are rendered alongside their extracted text. The browser keeps the original assets on the paired host. The terminal renders supported images when its color terminal allows it and keeps an alt-text fallback when it cannot.
+Figures and diagrams stay in the reading flow. EPUB images and embedded PDF images are rendered as images, while PDF body text remains selectable text. Captions and accessible descriptions are preserved. The browser keeps the original assets on the paired host. The terminal renders supported images when its color terminal allows it and keeps an alt-text fallback when it cannot.
 
 When you meet an unfamiliar word, look it up without leaving the page.
 
