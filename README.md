@@ -42,6 +42,8 @@ batreader web --lan-http
 
 Scan the QR code printed in the terminal with your phone. Your phone opens the paired library in its browser. Keep the computer awake and leave batreader running while you read. Press `Ctrl+C` in the computer's terminal to stop.
 
+<img src="docs/screenshots/mobile-reader.png" alt="The Time Machine open in batreader's phone reader, with the reading page and controls visible" width="390">
+
 In the phone reader, tap **Aa → Typeface → Load system fonts** to see fonts installed on the computer hosting batreader. On HTTPS, browsers that support local font access can also list fonts installed on your phone after you grant permission. Otherwise, type an installed font's family name under **Use a font by name**. Host fonts load onto your phone when selected, so you do not need to install them there. Font, size, spacing and highlights are saved separately in each browser.
 
 For HTTPS setup and more phone controls, see the [phone and tablet guide](docs/browser-reader.md#read-from-a-phone-or-tablet).
