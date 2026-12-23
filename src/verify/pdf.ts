@@ -113,6 +113,8 @@ export interface PdfImage {
   data: Uint8Array;
 }
 
+const MIN_PDF_FIGURE_EDGE = 16;
+
 /**
  * Per-page text extraction straight from pdf.js. pdf-parse's output has no
  * page boundaries (its pages are joined with '\n\n'), so "Page N" sections
@@ -187,7 +189,10 @@ function normalizePdfImage(object: any): PdfImage | undefined {
   const width = Number(object?.width);
   const height = Number(object?.height);
   const raw = object?.data;
-  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 || width * height > 12_000_000 || !raw) return;
+  // PDF.js exposes tiny raster masks used for text, bullets and punctuation
+  // through the same operators as photographs. They are not standalone book
+  // figures and produce a column of dots when placed after the page text.
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < MIN_PDF_FIGURE_EDGE || height < MIN_PDF_FIGURE_EDGE || width * height > 12_000_000 || !raw) return;
   const source = raw instanceof Uint8Array
     ? raw
     : raw.buffer instanceof ArrayBuffer

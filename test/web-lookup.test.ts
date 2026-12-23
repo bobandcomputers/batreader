@@ -7,17 +7,17 @@ import { deflateSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { PNG } from 'pngjs';
 
-function makePdfWithImage(): Buffer {
+function makePdfWithImage(width = 64, height = 64): Buffer {
   const text = 'BT\n/F1 18 Tf\n20 100 Td\n(PDF words) Tj\nET\n';
   const content = 'q\n1 0 0 1 20 20 cm\n/Im1 Do\nQ\n';
-  const image = deflateSync(Buffer.from([255, 0, 0]));
+  const image = deflateSync(Buffer.alloc(width * height * 3, 255));
   const objects = [
     Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
     Buffer.from('<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
     Buffer.from('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 4 0 R >>'),
     Buffer.from(`<< /Length ${Buffer.byteLength(text + content)} >>\nstream\n${text}${content}endstream`),
     Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
-    Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${image.length} >>\nstream\n`), image, Buffer.from('\nendstream')]),
+    Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${image.length} >>\nstream\n`), image, Buffer.from('\nendstream')]),
   ];
   let pdf = Buffer.from('%PDF-1.4\n');
   const offsets = [0];
@@ -179,6 +179,7 @@ test('browser keeps PDF body text and embedded images as separate resources', as
     assert.deepEqual(section.blocks, ['PDF words']);
     assert.equal(section.images?.length, 1);
     assert.equal(section.images![0]!.mediaType, 'image/png');
+    assert.equal(section.images![0]!.width, 64);
     assert.equal('resource' in section.images![0]!, false);
     const media = await fetch(`${app.url}/api/books/${bookId}/media/${section.images![0]!.id}`, { headers: { cookie } });
     assert.equal(media.status, 200);

@@ -49,17 +49,17 @@ function makePdf(): Uint8Array {
   return new TextEncoder().encode(pdf);
 }
 
-function makePdfWithImage(): Uint8Array {
+function makePdfWithImage(width = 64, height = 64): Uint8Array {
   const text = 'BT\n/F1 18 Tf\n20 100 Td\n(PDF words) Tj\nET\n';
   const content = `q\n1 0 0 1 20 20 cm\n/Im1 Do\nQ\n`;
-  const image = deflateSync(Buffer.from([255, 0, 0]));
+  const image = deflateSync(Buffer.alloc(width * height * 3, 255));
   const objects = [
     Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
     Buffer.from('<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
     Buffer.from('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 4 0 R >>'),
     Buffer.from(`<< /Length ${Buffer.byteLength(text + content)} >>\nstream\n${text}${content}endstream`),
     Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
-    Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${image.length} >>\nstream\n`), image, Buffer.from('\nendstream')]),
+    Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${image.length} >>\nstream\n`), image, Buffer.from('\nendstream')]),
   ];
   let pdf = Buffer.from('%PDF-1.4\n');
   const offsets = [0];
@@ -77,7 +77,7 @@ function makePdfWithImage(): Uint8Array {
 function makePdfWithJpeg(): Uint8Array {
   const text = 'BT\n/F1 18 Tf\n20 100 Td\n(JPEG words) Tj\nET\n';
   const content = 'q\n1 0 0 1 20 20 cm\n/Im1 Do\nQ\n';
-  const jpegBytes = jpeg.encode({ data: Buffer.from([255, 0, 0, 255]), width: 1, height: 1 }, 90).data;
+  const jpegBytes = jpeg.encode({ data: Buffer.alloc(64 * 64 * 4, 255), width: 64, height: 64 }, 90).data;
   const objects = [
     Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
     Buffer.from('<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
@@ -218,13 +218,18 @@ test('PDF sections keep body text as text and extract embedded images separately
   assert.equal(withImage.doc.sections[0]!.images?.length, 1);
   assert.deepEqual(withImage.doc.sections[0]!.images?.[0], {
     id: 'pdf-1-image-0', alt: 'Illustration on page 1', afterBlock: 1,
-    width: 1, height: 1, mediaType: 'image/png', resource: 'pdf-images/pdf-1-image-0.png', page: 1,
+    width: 64, height: 64, mediaType: 'image/png', resource: 'pdf-images/pdf-1-image-0.png', page: 1,
   });
+
+  const withTinyImage = await openForReading('pdf-tiny-raster', 'fixture.pdf', { rawOverride: makePdfWithImage(1, 1) });
+  assert.deepEqual(withTinyImage.doc.sections[0]!.blocks, ['PDF words']);
+  assert.deepEqual(withTinyImage.doc.sections[0]!.images, []);
 
   const withJpeg = await openForReading('pdf-embedded-jpeg', 'fixture.pdf', { rawOverride: makePdfWithJpeg() });
   assert.deepEqual(withJpeg.doc.sections[0]!.blocks, ['JPEG words']);
   assert.equal(withJpeg.doc.sections[0]!.images?.length, 1);
   assert.equal(withJpeg.doc.sections[0]!.images?.[0]?.mediaType, 'image/png');
+  assert.equal(withJpeg.doc.sections[0]!.images?.[0]?.width, 64);
 });
 
 test('opening another book at the same width cannot reuse the previous book’s page', () => {
