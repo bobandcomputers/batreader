@@ -3,13 +3,15 @@ import path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import JSZip from 'jszip';
 import { PNG } from 'pngjs';
+import type { DocImage } from './doc-model.js';
+import { readPdfImage } from '../verify/pdf-crop.js';
 
 interface Image { width: number; height: number; data: Uint8Array }
 interface MediaRequest {
   directory: string;
   bookId: string;
   width: number;
-  images: Array<{ id: string; resource?: string; page?: number; mediaType: string; rows: number }>;
+  images: Array<DocImage & { rows: number }>;
 }
 
 async function bounded(file: JSZip.JSZipObject, limit: number): Promise<Buffer> {
@@ -34,7 +36,7 @@ async function bounded(file: JSZip.JSZipObject, limit: number): Promise<Buffer> 
 async function decode(request: MediaRequest, image: MediaRequest['images'][number], zip: JSZip | undefined): Promise<Image | undefined> {
   let bytes: Buffer;
   if (image.resource?.startsWith('pdf-images/')) {
-    bytes = await readFile(path.join(request.directory, request.bookId, image.resource));
+    bytes = await readPdfImage(path.join(request.directory, request.bookId), image.resource, image.crop);
   } else if (image.resource) {
     const file = zip?.files[image.resource];
     if (!file || file.dir) return;

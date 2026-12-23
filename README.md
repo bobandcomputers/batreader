@@ -54,7 +54,7 @@ You can read offline, search a book and bookmark passages.
 
 ![Chapter V of The Time Machine in the light theme, with the chapter list and reading progress on the left](docs/screenshots/reader.png)
 
-Figures and diagrams stay in the reading flow. EPUB images and embedded PDF images are rendered as images, while PDF body text remains selectable text. Captions and accessible descriptions are preserved. The browser keeps the original assets on the paired host. The terminal renders supported images when its color terminal allows it and keeps an alt-text fallback when it cannot.
+EPUB illustrations and embedded PDF images appear alongside selectable text. With [Poppler installed on the host](docs/installation.md#if-a-pdf-diagram-is-missing), batreader can also crop some captioned PDF diagrams into separate images. Captions and accessible descriptions are preserved. A color terminal can display supported images and uses an alt-text fallback when an image cannot be displayed.
 
 When you meet an unfamiliar word, look it up without leaving the page.
 

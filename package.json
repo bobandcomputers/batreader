@@ -1,6 +1,6 @@
 {
   "name": "batreader",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Read local books in your terminal or browser with shared progress, bookmarks and vocabulary.",
   "type": "module",
   "bin": {

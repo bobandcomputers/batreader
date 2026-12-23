@@ -7,7 +7,7 @@
 
 import { stat as statFile } from 'node:fs/promises';
 import { sniff } from '../verify/sniff.js';
-import { sha256Hex } from '../util/hash.js';
+import { hashKey, sha256Hex } from '../util/hash.js';
 import { cacheDir, ensureDir } from '../paths.js';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -76,6 +76,7 @@ export async function openForReading(bookId: string, source: string, opts: { for
     throw new Error('batreader opens local files only — import the book with `batreader import <file>` and read it from the library');
   }
   let raw: Uint8Array;
+  let saved = false;
   let metaTitle: string | undefined;
   let metaAuthor: string | undefined;
 
@@ -85,16 +86,17 @@ export async function openForReading(bookId: string, source: string, opts: { for
     const cached = await readContentCache(bookId);
     if (cached) {
       raw = cached.raw;
+      saved = true;
       metaTitle = cached.meta.title;
       metaAuthor = cached.meta.author;
     } else {
       raw = await readLocalFile(source);
-      await writeContentCache(bookId, raw, { effectiveUrl: source, requestUrl: source, title: metaTitle, author: metaAuthor });
+      saved = await writeContentCache(bookId, raw, { effectiveUrl: source, requestUrl: source, title: metaTitle, author: metaAuthor });
     }
   }
   const fingerprint = sha256Hex(raw.slice(0, 65_536)) + '-' + sha256Hex(raw).slice(0, 8);
 
-  const built = await buildDocument(bookId, source, raw, opts.format, metaTitle, metaAuthor, warnings);
+  const built = await buildDocument(bookId, source, raw, opts.format, metaTitle, metaAuthor, warnings, { fingerprint, saved });
   if (!opts.rawOverride) {
     upsertLibrary({
       bookId, url: source, format: built.doc.format, sizeBytes: raw.length, sections: built.doc.sections.length,
@@ -113,6 +115,7 @@ async function buildDocument(
   metaTitle: string | undefined,
   metaAuthor: string | undefined,
   warnings: string[],
+  { fingerprint, saved }: { fingerprint: string; saved: boolean },
 ): Promise<{ doc: ReaderDocument; warnings: string[] }> {
   const kind = sniff(raw, contentTypeHint(source, formatHint));
   if (kind === 'epub' || kind === 'zip') {
@@ -126,6 +129,7 @@ async function buildDocument(
     // true per-page extraction (pdf-parse's joined text has no page
     // boundaries) + the embedded outline for a real chapter list
     const { pdfPages, pdfOutline } = await import('../verify/pdf.js');
+    const { readPdfImage } = await import('../verify/pdf-crop.js');
     const pdf = await pdfPages(raw).catch(() => null);
     if (!pdf || pdf.pages.length === 0) throw new Error('invalid or unreadable pdf');
     // scanned detection: little or no extractable text. Keep whatever text
@@ -134,6 +138,7 @@ async function buildDocument(
     const scanned = words < Math.max(10, pdf.pages.length * 10);
     if (scanned) warnings.push('little/no extractable text — likely scanned; OCR is opt-in (O in reader)');
     else if (words / pdf.pages.length < 60) warnings.push('sparse text per page — possibly scanned');
+    if (pdf.missingRenderer) warnings.push('Some PDF diagrams need Poppler (pdftoppm) installed on the host.');
 
     // Pages are grouped into reading chunks: a single PDF page is barely a
     // screen of text, so one-section-per-page makes every scroll gesture hop
@@ -142,7 +147,7 @@ async function buildDocument(
     // edges); chapter jumps stay page-accurate via pageToSection.
     const perChunk = Math.max(1, Math.min(10, Math.ceil(pdf.pages.length / 200)));
     const chunks: Array<{ blocks: string[]; images: DocImage[]; pages: string[]; firstPage: number; lastPage: number }> = [];
-    const pdfImageDir = await ensureDir(path.join(cacheDir(), 'content', bookId, 'pdf-images'));
+    const pdfImageDir = await ensureDir(path.join(contentDir(bookId), 'pdf-images'));
     for (let i = 0; i < pdf.pages.length; i += perChunk) {
       const pageTexts = pdf.pages.slice(i, i + perChunk);
       const blocks: string[] = [];
@@ -152,7 +157,23 @@ async function buildDocument(
         blocks.push(...pageTexts[pageOffset]!.split(/\n{2,}/).map(b => b.replace(/[ \t]+/g, ' ').trim()).filter(b => b.length > 1));
         for (let imageIndex = 0; imageIndex < (pdf.images[pageNumber - 1]?.length ?? 0); imageIndex++) {
           const image = pdf.images[pageNumber - 1]![imageIndex]!;
-          const id = `pdf-${pageNumber}-image-${imageIndex}`;
+          if ('crop' in image) {
+            const { crop, alt } = image;
+            // Re-importing a different PDF at the same path must invalidate both
+            // the host's crop and the paired browser's cached media URL.
+            const id = `pdf-${pageNumber}-figure-${hashKey(fingerprint, JSON.stringify(crop))}`;
+            const resource = `pdf-images/${id}.png`;
+            if (!saved) {
+              try { await readPdfImage(contentDir(bookId), resource, crop, raw); }
+              catch { continue; } // An optional renderer must never prevent reading the text.
+            }
+            images.push({
+              id, alt, afterBlock: blocks.length, width: crop.width, height: crop.height,
+              mediaType: 'image/png', resource, page: pageNumber, crop,
+            });
+            continue;
+          }
+          const id = `pdf-${pageNumber}-image-${imageIndex}-${fingerprint}`;
           const png = new PNG({ width: image.width, height: image.height });
           png.data.set(image.data);
           await writeFile(path.join(pdfImageDir, `${id}.png`), PNG.sync.write(png));
@@ -256,14 +277,16 @@ async function readContentCache(bookId: string): Promise<{ raw: Uint8Array; meta
   }
 }
 
-async function writeContentCache(bookId: string, raw: Uint8Array, meta: Omit<ContentMeta, 'savedAt'>): Promise<void> {
+async function writeContentCache(bookId: string, raw: Uint8Array, meta: Omit<ContentMeta, 'savedAt'>): Promise<boolean> {
   try {
     const dir = contentDir(bookId);
     await ensureDir(dir);
     await writeFile(path.join(dir, 'raw.bin'), raw);
     await writeContentCacheFile(dir, meta);
+    return true;
   } catch {
     // cache write is best-effort; reading still works, it just re-reads next time
+    return false;
   }
 }
 

@@ -27,6 +27,7 @@ import { sentenceForOccurrence } from '../dict/words.js';
 import { cleanWordToken } from '../dict/lemmatize.js';
 import { listSystemFontFaces } from '../reader/fonts.js';
 import type { ReaderDocument } from '../reader/doc-model.js';
+import { readPdfImage } from '../verify/pdf-crop.js';
 
 export interface WebServerOptions { port?: number; lan?: boolean; lanHttp?: boolean; cert?: string; key?: string }
 class HttpError extends Error { constructor(public status: number, message: string) { super(message); } }
@@ -176,7 +177,9 @@ export async function startWebServer(options: WebServerOptions = {}) {
       if (image.resource.startsWith('pdf-images/')) {
         const relative = path.posix.normalize(image.resource);
         if (relative !== image.resource || relative.startsWith('../')) throw new HttpError(404, 'Book image not found.');
-        const bytes = await readFile(path.join(contentDir, relative));
+        const bytes = await readPdfImage(contentDir, relative, image.crop).catch(() => {
+          throw new HttpError(404, 'This PDF image could not be loaded.');
+        });
         res.setHeader('content-type', image.mediaType);
         res.setHeader('content-length', String(bytes.length));
         res.setHeader('cache-control', 'private, max-age=86400');
@@ -360,7 +363,7 @@ function publicDocument(doc: ReaderDocument): ReaderDocument {
     meta: { title: doc.meta.title, author: doc.meta.author },
     sections: doc.sections.map(section => ({
       ...section,
-      ...(section.images ? { images: section.images.map(({ resource: _resource, ...image }) => image) } : {}),
+      ...(section.images ? { images: section.images.map(({ resource: _resource, crop: _crop, ...image }) => image) } : {}),
     })),
   };
 }

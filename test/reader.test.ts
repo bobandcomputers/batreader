@@ -13,6 +13,8 @@ import { openForReading } from '../src/reader/open.js';
 import { lineForAnchor } from '../src/reader/position.js';
 import { loadProgress } from '../src/reader/persistence.js';
 import { visualWidth } from '../src/util/text.js';
+import { pdfPages } from '../src/verify/pdf.js';
+import { hasPoppler, makePdfWithVectorFigure } from './pdf-figure.js';
 
 function makeEpub(): Promise<Uint8Array> {
   const zip = new JSZip();
@@ -214,11 +216,12 @@ test('PDF sections keep body text as text and extract embedded images separately
   assert.deepEqual(doc.sections[0]!.images, []);
 
   const withImage = await openForReading('pdf-embedded-image', 'fixture.pdf', { rawOverride: makePdfWithImage() });
+  const id = `pdf-1-image-0-${withImage.fingerprint}`;
   assert.deepEqual(withImage.doc.sections[0]!.blocks, ['PDF words']);
   assert.equal(withImage.doc.sections[0]!.images?.length, 1);
   assert.deepEqual(withImage.doc.sections[0]!.images?.[0], {
-    id: 'pdf-1-image-0', alt: 'Illustration on page 1', afterBlock: 1,
-    width: 64, height: 64, mediaType: 'image/png', resource: 'pdf-images/pdf-1-image-0.png', page: 1,
+    id, alt: 'Illustration on page 1', afterBlock: 1,
+    width: 64, height: 64, mediaType: 'image/png', resource: `pdf-images/${id}.png`, page: 1,
   });
 
   const withTinyImage = await openForReading('pdf-tiny-raster', 'fixture.pdf', { rawOverride: makePdfWithImage(1, 1) });
@@ -230,6 +233,60 @@ test('PDF sections keep body text as text and extract embedded images separately
   assert.equal(withJpeg.doc.sections[0]!.images?.length, 1);
   assert.equal(withJpeg.doc.sections[0]!.images?.[0]?.mediaType, 'image/png');
   assert.equal(withJpeg.doc.sections[0]!.images?.[0]?.width, 64);
+});
+
+test('PDF vector figures are cropped into separate image assets while captions remain text', async t => {
+  if (!await hasPoppler()) return t.skip('Poppler pdftoppm is unavailable');
+  const previous = process.env.BATREADER_CACHE;
+  const cache = await mkdtemp(path.join(tmpdir(), 'batreader-pdf-figure-'));
+  process.env.BATREADER_CACHE = cache;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.BATREADER_CACHE; else process.env.BATREADER_CACHE = previous;
+    await rm(cache, { recursive: true, force: true });
+  });
+  const { doc } = await openForReading('pdf-vector-figure', 'fixture.pdf', { rawOverride: makePdfWithVectorFigure() });
+  const section = doc.sections[0]!;
+  assert.deepEqual(section.blocks, ['Body words\nFigure 1.1 Vector network']);
+  assert.equal(section.images?.length, 1);
+  const image = section.images![0]!;
+  assert.equal(image.alt, 'Figure 1.1 Vector network');
+  assert.equal(image.afterBlock, 1);
+  assert.deepEqual(image.crop, { page: 1, x: 40, y: 100, width: 320, height: 200 });
+});
+
+test('PDF ordinary rectangles, missing captions and page-wide clips do not produce figures', async () => {
+  for (const options of [
+    { clip: '20 50 160 100 re S' }, { caption: 'See Figure 1.1' }, { clip: '0 0 200 200 re W n' },
+    { drawingText: 'BT /F1 7 Tf 25 100 Td (This bit of body text is in a box here.) Tj 0 -9 Td (And it has a second line of text as well.) Tj ET' },
+  ]) {
+    const pdf = await pdfPages(makePdfWithVectorFigure(options));
+    assert.deepEqual(pdf.images[0], []);
+  }
+});
+
+test('PDF diagram geometry follows transforms, crop box, rotation and negative rectangle sizes', async t => {
+  if (!await hasPoppler()) return t.skip('Poppler pdftoppm is unavailable');
+  const pdf = await pdfPages(makePdfWithVectorFigure({
+    clip: '1 0 0 1 20 50 cm 160 100 -160 -100 re W* n', page: '/CropBox [10 20 190 190] /Rotate 90', caption: 'Fig. 7: Network',
+  }));
+  assert.deepEqual(pdf.images[0], [{ alt: 'Fig. 7: Network', crop: { page: 1, x: 60, y: 20, width: 200, height: 320 } }]);
+});
+
+test('PDF diagram includes its raster pieces and keeps a separate photo on the same page', async t => {
+  if (!await hasPoppler()) return t.skip('Poppler pdftoppm is unavailable');
+  const pdf = await pdfPages(makePdfWithVectorFigure({ mixed: true }));
+  const images = pdf.images[0]!;
+  assert.deepEqual(images.map(image => 'crop' in image ? image.alt : image.width), ['Figure 1.1 Vector network', 32]);
+});
+
+test('PDF without Poppler keeps selectable text and all embedded images', async t => {
+  const previous = process.env.PATH;
+  process.env.PATH = '';
+  t.after(() => { if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous; });
+  const pdf = await pdfPages(makePdfWithVectorFigure({ mixed: true }));
+  assert.equal(pdf.pages[0], 'Body words\nFigure 1.1 Vector network');
+  assert.deepEqual(pdf.images[0]!.map(image => 'data' in image && image.width), [32, 32]);
+  assert.equal(pdf.missingRenderer, true);
 });
 
 test('opening another book at the same width cannot reuse the previous book’s page', () => {

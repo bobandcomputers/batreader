@@ -4,6 +4,9 @@
  */
 
 import { createRequire } from 'node:module';
+import jpeg from 'jpeg-js';
+import { canRenderPdfCrops } from './pdf-crop.js';
+import { findVectorFigures, type PageFigures, type PdfFigure } from './pdf-figures.js';
 
 export interface PdfValidation {
   ok: boolean;
@@ -22,7 +25,7 @@ let pdfjs: any = null;
 async function pdfjsLib(): Promise<any> {
   if (pdfjs) return pdfjs;
   const req = createRequire(import.meta.url);
-  installNodeJpegImage(req);
+  installNodeJpegImage();
   pdfjs = req('pdf-parse/lib/pdf.js/v1.10.100/build/pdf.js');
   pdfjs.disableWorker = true;
   // pdf.js 1.10 reads defaults from its exported PDFJS namespace. The
@@ -40,9 +43,8 @@ async function pdfjsLib(): Promise<any> {
   return pdfjs;
 }
 
-function installNodeJpegImage(req: NodeRequire): void {
+function installNodeJpegImage(): void {
   if (typeof (globalThis as typeof globalThis & { Image?: unknown }).Image !== 'undefined') return;
-  const jpeg = req('jpeg-js') as { decode(data: Uint8Array, options?: { maxResolutionInMP?: number; maxMemoryUsageInMB?: number }): { width: number; height: number; data: Uint8Array } };
   class NodeJpegImage {
     width = 0;
     height = 0;
@@ -100,8 +102,9 @@ export interface PdfPages {
   pages: string[];
   /** Intrinsic page dimensions in PDF points, aligned with pages. */
   sizes: Array<{ width: number; height: number }>;
-  /** Embedded raster images in operator order, aligned with pages. */
-  images: PdfImage[][];
+  /** Embedded pixels and bounded diagram regions in page operator order. */
+  images: Array<Array<PdfImage | PdfFigure>>;
+  missingRenderer: boolean;
   title?: string;
   author?: string;
 }
@@ -128,7 +131,8 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
   try {
     const pages: string[] = [];
     const sizes: Array<{ width: number; height: number }> = [];
-    const images: PdfImage[][] = [];
+    const images: PdfPages['images'] = [];
+    let canCrop: boolean | undefined;
     for (let i = 1; i <= doc.numPages; i++) {
       const page = await doc.getPage(i);
       const view = page.view as number[] | undefined;
@@ -147,7 +151,10 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
       }
       pages.push(text);
       sizes.push({ width, height });
-      images.push(await extractPdfImages(page, pdfjs));
+      const ops = await page.getOperatorList().catch(() => null);
+      const figures = ops && canCrop !== false ? findVectorFigures(page, pdfjs, ops, tc.items) : undefined;
+      if (figures) canCrop ??= await canRenderPdfCrops();
+      images.push(await extractPdfImages(page, pdfjs, ops, canCrop ? figures : undefined));
       page.cleanup?.();
     }
     const meta = await doc.getMetadata().catch(() => null);
@@ -158,22 +165,24 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
       pages,
       sizes,
       images,
+      missingRenderer: canCrop === false,
       title: clean((meta as any)?.info?.Title),
       author: clean((meta as any)?.info?.Author),
     };
   } finally {
-    doc.destroy?.();
+    await doc.destroy();
   }
 }
 
-async function extractPdfImages(page: any, lib: any): Promise<PdfImage[]> {
-  const ops = await page.getOperatorList?.().catch(() => null);
+async function extractPdfImages(page: any, lib: any, ops: any, figures?: PageFigures): Promise<Array<PdfImage | PdfFigure>> {
   if (!ops) return [];
   const imageOps = new Set([lib.OPS.paintImageXObject, lib.OPS.paintJpegXObject, lib.OPS.paintImageXObjectRepeat]);
-  const images: PdfImage[] = [];
+  const images: Array<PdfImage | PdfFigure> = [];
   let pixels = 0;
   for (let i = 0; i < ops.fnArray.length; i++) {
-    if (!imageOps.has(ops.fnArray[i])) continue;
+    const figure = figures?.byOperator.get(i);
+    if (figure) images.push(figure);
+    if (!imageOps.has(ops.fnArray[i]) || figures?.covered.has(i)) continue;
     const id = ops.argsArray[i]?.[0];
     if (typeof id !== 'string') continue;
     const object = await new Promise<any>(resolve => page.objs.get(id, resolve));

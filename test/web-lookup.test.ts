@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { PNG } from 'pngjs';
+import { hasPoppler, makePdfWithVectorFigure } from './pdf-figure.js';
 
 function makePdfWithImage(width = 64, height = 64): Buffer {
   const text = 'BT\n/F1 18 Tf\n20 100 Td\n(PDF words) Tj\nET\n';
@@ -185,6 +186,58 @@ test('browser keeps PDF body text and embedded images as separate resources', as
     assert.equal(media.status, 200);
     assert.equal(media.headers.get('content-type'), 'image/png');
     assert.ok((await media.arrayBuffer()).byteLength > 0);
+  } finally {
+    await app?.close();
+    if (previous.state === undefined) delete process.env.BATREADER_STATE; else process.env.BATREADER_STATE = previous.state;
+    if (previous.cache === undefined) delete process.env.BATREADER_CACHE; else process.env.BATREADER_CACHE = previous.cache;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('browser serves captioned PDF vector figures separately from body text', async t => {
+  if (!await hasPoppler()) return t.skip('Poppler pdftoppm is unavailable');
+  const home = await mkdtemp(path.join(tmpdir(), 'batreader-web-pdf-vector-'));
+  const previous = { state: process.env.BATREADER_STATE, cache: process.env.BATREADER_CACHE };
+  process.env.BATREADER_STATE = path.join(home, 'state');
+  process.env.BATREADER_CACHE = path.join(home, 'cache');
+  let app: Awaited<ReturnType<typeof import('../src/web/server.js').startWebServer>> | undefined;
+  try {
+    const [{ importLocalBook }, server] = await Promise.all([import('../src/reader/import.js'), import('../src/web/server.js')]);
+    const file = path.join(home, 'vector.pdf');
+    await writeFile(file, makePdfWithVectorFigure());
+    const bookId = (await importLocalBook(file)).imported[0]!.bookId;
+    app = await server.startWebServer({ port: 0 });
+    const paired = await fetch(`${app.url}/api/pair`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: app.pairingCode }),
+    });
+    const cookie = paired.headers.get('set-cookie')!.split(';')[0]!;
+    const response = await fetch(`${app.url}/api/books/${bookId}`, { headers: { cookie } });
+    assert.equal(response.status, 200);
+    const payload = await response.json() as { doc: { sections: Array<{ blocks: string[]; images?: Array<{ id: string; alt: string; width: number; height: number }> }> } };
+    const section = payload.doc.sections[0]!;
+    assert.deepEqual(section.blocks, ['Body words\nFigure 1.1 Vector network']);
+    assert.equal(section.images?.length, 1);
+    const image = section.images![0]!;
+    assert.equal(image.alt, 'Figure 1.1 Vector network');
+    assert.equal('resource' in image || 'crop' in image, false);
+    assert.equal(image.width, 320);
+    assert.equal(image.height, 200);
+    const dir = path.join(home, 'cache', 'content', bookId);
+    const url = `${app.url}/api/books/${bookId}/media/${image.id}`;
+    assert.equal((await fetch(url)).status, 401);
+    assert.deepEqual(await readdir(path.join(dir, 'pdf-images')), [], 'opening a book does not render every diagram');
+    const media = await fetch(url, { headers: { cookie } });
+    assert.equal(media.status, 200);
+    assert.equal(media.headers.get('content-type'), 'image/png');
+    const bytes = Buffer.from(await media.arrayBuffer());
+    assert.ok(bytes.length > 100);
+    assert.equal(bytes.subarray(1, 4).toString(), 'PNG');
+    assert.equal(bytes.readUInt32BE(16), image.width);
+    assert.equal(bytes.readUInt32BE(20), image.height);
+    assert.deepEqual(await readdir(path.join(dir, 'pdf-images')), [`${image.id}.png`]);
+    await rm(path.join(dir, 'raw.bin'));
+    const cached = await fetch(url, { headers: { cookie } });
+    assert.deepEqual(Buffer.from(await cached.arrayBuffer()), bytes);
   } finally {
     await app?.close();
     if (previous.state === undefined) delete process.env.BATREADER_STATE; else process.env.BATREADER_STATE = previous.state;

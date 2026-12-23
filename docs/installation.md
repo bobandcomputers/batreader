@@ -78,6 +78,10 @@ Run `batreader web --no-open`, then open the printed address and enter the pairi
 
 If port 4317 is busy, stop any previous reader with `Ctrl+C` in its terminal. If another app needs that port, use `batreader web --port 4318` or `batreader read "My Book.epub" --web --port 4318`. Use the same address and port each time to see your browser's saved highlights and font settings.
 
+## If a PDF diagram is missing
+
+Some PDFs draw diagrams as lines and shapes. To let batreader render supported diagrams, install Poppler on the computer running batreader and make sure `pdftoppm -v` works in a new terminal. On Debian or Ubuntu, Poppler's command-line tools are in the `poppler-utils` package. On macOS with Homebrew, run `brew install poppler`. Restart the reader after installing it. You can still read PDF text and embedded photos without Poppler.
+
 ## Back up or delete saved data
 
 Uninstalling keeps these folders. To back up your library, stop both readers and copy the folders to a safe location. To erase the data after uninstalling, delete only the batreader folders you no longer need. **The cache can contain your only remaining copy of an imported book.**

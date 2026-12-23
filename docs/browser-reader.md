@@ -50,7 +50,9 @@ Open the featured book to resume reading, or tap **View all** for the alphabetic
 
 In the reader, **Aa** opens appearance settings. The list opens contents and bookmarks, and the bookmark button saves your position. Scroll down to hide controls and up to bring them back. Between the sun and moon buttons, open **More reading controls** for search, saved words, or **Keep controls visible**.
 
-Figures and diagrams remain in the reading flow. EPUB images and embedded PDF images are shown separately from the PDF body text, so paragraphs remain selectable text instead of being duplicated inside a page screenshot. Captions and accessible descriptions are preserved. Scanned PDFs expose their embedded page image while optional OCR remains a separate terminal action. Images stay on the host and are served only to the paired browser.
+EPUB illustrations and embedded PDF photos appear alongside selectable text. For some PDFs, batreader can also recognize a diagram by its caption and drawing bounds. It renders just that region as an image when you reach it, and keeps the caption in the text. This requires Poppler's `pdftoppm` on the computer running batreader. EPUB images and embedded PDF photos work without Poppler. Diagrams with no recognizable caption or bounds may be missed.
+
+Scanned PDFs can show their embedded page images. OCR remains a separate, optional terminal action. Images stay on the host and are served only to paired browsers.
 
 Tap a word to look it up. To mark a passage, select the text and choose **Highlight**. Open **Highlights** to return to a passage or remove it. Highlights are stored in this browser, separately from the bookmarks shared with other devices.
 

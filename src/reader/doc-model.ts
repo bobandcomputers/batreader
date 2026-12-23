@@ -1,4 +1,5 @@
 /** Format-independent reader document model. Never fabricates structure or metadata. */
+import type { PdfCrop } from '../verify/pdf-crop.js';
 
 export interface ReaderDocument {
   bookId: string;
@@ -32,6 +33,8 @@ export interface DocImage {
   mediaType: string;
   /** Internal EPUB or extracted-PDF asset path. Stripped from browser JSON. */
   resource?: string;
+  /** Host-only rendering instructions for a diagram in the saved PDF. */
+  crop?: PdfCrop;
   /** PDF page number, 1-based. */
   page?: number;
 }
