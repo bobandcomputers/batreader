@@ -23,6 +23,7 @@ jobs:
       - run: sudo apt-get update
       - run: sudo apt-get install -y nsis poppler-utils
       - run: npm ci --ignore-scripts
+      - run: npm run build
       - run: npm test
       - run: npm run package
       - run: npm run test:install
