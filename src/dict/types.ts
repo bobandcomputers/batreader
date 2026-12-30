@@ -11,6 +11,8 @@ export interface DictEntry {
   headword: string;        // as the user saw it in the book
   lemma: string;           // normalized lookup form
   phonetic?: string;
+  audioUrl?: string;       // recorded pronunciation of the lemma, downloaded only on request
+  baseWord?: string;       // a form-of link supplied alongside another provider's definitions
   senses: DictSense[];
   sources: string[];       // e.g. ['seed', 'dictionaryapi.dev', 'cache'] — never flattened away
   fetchedAt: number;
@@ -40,6 +42,7 @@ export interface ContextAnalysis {
   senseIndex: number | null;         // index into DictEntry.senses, null = uncertain
   explanation: string;
   paraphrase?: string;
+  examples: string[];
   idiom?: string;                    // idiom/phrasal/figurative note
   ambiguous?: boolean;               // multiple plausible readings — explain, don't pick
   model: string;

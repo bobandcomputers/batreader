@@ -541,6 +541,36 @@ test('P and p find the same phrase over a line break, and save it with the origi
   assert.equal(entries[0]?.sentence, sentence);
 });
 
+test('dictionary follows the selected plural sense, saves the base word in context, and returns to the same sense', async () => {
+  const sentence = 'Two men crossed the street.';
+  const screens = await renderReader([clickText('men'), '.', '\r', 's', '\x1b', clickText('Look up'), clickText('Back to')], {
+    sidebarOpen: false, doc: { sections: [{ stableId: 'street', kind: 'implicit', blocks: [sentence] }] },
+    seeds: { dictEntry: { word: 'men', entry: { headword: 'men', lemma: 'men', sources: ['fixture'], fetchedAt: 0,
+      senses: [{ definition: 'People.' }, { definition: 'Plural of man.' }] } } },
+  });
+  assert.match(screens[1]!, /a +Listen/);
+  assert.doesNotMatch(screens[1]!, /Look up “man”/);
+  assert.match(screens[2]!, /Enter +Look up “man”/);
+  assert.match(screens[3]!, /an adult male human/);
+  assert.match(screens[5]!, /sense 2\/2/);
+  assert.match(screens[6]!, /Back to “men”/);
+  assert.match(last(screens), /Plural of man/);
+  const { loadVocabulary } = await import('../src/dict/notebook.js');
+  const [saved] = await loadVocabulary();
+  assert.equal(saved?.word, 'man');
+  assert.equal(saved?.sentence, sentence);
+  assert.match(saved!.definition, /adult male/);
+});
+
+test('narrow dictionary supports clicking the base word and going back', async () => {
+  const screens = await renderReader([clickText('women'), clickText('Look up'), clickText('Back to')], {
+    cols: 49, rows: 22, sidebarOpen: false,
+    doc: { sections: [{ stableId: 'shore', kind: 'implicit', blocks: ['Two women walked along the shore.'] }] },
+  });
+  assert.match(screens[2]!, /an adult female human/);
+  assert.match(last(screens), /plural of “woman”/);
+});
+
 test('persian block: seeded fa cache renders in the lookup panel (F toggle + prefs persist)', async () => {
   const screens = await renderReader(['w', 'w', 'h', 'a', '\r', 'F', 'F'], {
     seeds: {

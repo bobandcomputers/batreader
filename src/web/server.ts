@@ -24,7 +24,8 @@ import { fetchFarsi, readCachedFarsi } from '../dict/farsi.js';
 import { explainInContext } from '../dict/context.js';
 import { loadVocabulary, saveVocabEntry, setVocabNote } from '../dict/notebook.js';
 import { sentenceForOccurrence } from '../dict/words.js';
-import { cleanWordToken } from '../dict/lemmatize.js';
+import { cleanWordToken, wordLinks } from '../dict/lemmatize.js';
+import { loadPronunciation } from '../dict/pronunciation.js';
 import { listSystemFontFaces } from '../reader/fonts.js';
 import type { ReaderDocument } from '../reader/doc-model.js';
 import { readPdfImage } from '../verify/pdf-crop.js';
@@ -224,7 +225,7 @@ export async function startWebServer(options: WebServerOptions = {}) {
       documents.delete(id); coverCache.delete(id); epubCache.delete(id);
       broadcast({ libraryChanged: true }); json(res, { bookId: id }); return;
     }
-    const match = route.match(/^\/api\/books\/([\w-]+)(?:\/(cover|progress|lookup|lookup-online|farsi|explain|vocabulary))?$/);
+    const match = route.match(/^\/api\/books\/([\w-]+)(?:\/(cover|progress|lookup|lookup-online|pronunciation|farsi|explain|vocabulary))?$/);
     if (match) {
       const [, id, action] = match;
       if (action === 'cover' && method === 'GET') {
@@ -255,8 +256,13 @@ export async function startWebServer(options: WebServerOptions = {}) {
           writer: `web-${text(input.writer, 100)}`, updatedAt: Date.now() }, expected);
         broadcast({ progress: { [id]: rec } }); json(res, rec); return;
       }
-      if (['lookup', 'lookup-online', 'farsi', 'explain', 'vocabulary'].includes(action ?? '') && method === 'POST') {
-        const input = await jsonBody(req);
+      const audio = action === 'pronunciation' && method === 'GET';
+      if (audio || (['lookup', 'lookup-online', 'farsi', 'explain', 'vocabulary'].includes(action ?? '') && method === 'POST')) {
+        const query = url.searchParams;
+        const input: Record<string, unknown> = audio ? {
+          sectionIdx: Number(query.get('sectionIdx') ?? NaN), block: Number(query.get('block') ?? NaN),
+          offset: Number(query.get('offset') ?? NaN), phrase: query.get('phrase') === 'true', baseWord: query.get('baseWord') ?? undefined,
+        } : await jsonBody(req);
         const section = doc.sections[integer(input.sectionIdx, 0, doc.sections.length - 1)];
         const block = readingText(section.blocks[integer(input.block, 0, section.blocks.length - 1)]);
         const offset = integer(input.offset, 0, Math.max(0, block.length - 1));
@@ -264,26 +270,40 @@ export async function startWebServer(options: WebServerOptions = {}) {
         const index = tokens.findIndex(m => m.index <= offset && offset < m.index + m[0].length);
         const token = tokens[index];
         if (!token) throw new HttpError(400, 'Select a word in the book.');
-        const word = cleanWordToken(token[0]);
-        if (!word || word.length > 100) throw new HttpError(400, 'Select a word of at most 100 characters.');
-        const phrase = input.phrase === true;
+        const original = cleanWordToken(token[0]);
+        if (!original || original.length > 100) throw new HttpError(400, 'Select a word of at most 100 characters.');
         const cfg = await loadConfig();
+        const neighbors = { prev: tokens[index - 1]?.[0], next: tokens[index + 1]?.[0] };
+        const source = await lookupLocal(original, cfg.dict, neighbors);
+        // All actions, including Listen and Save, must resolve the same entry.
+        // Only follow a link supplied by the dictionary for this book token.
+        let word = original;
+        if (input.baseWord !== undefined) {
+          const target = text(input.baseWord, 100);
+          const links = wordLinks(original, source.result.entry, await readCachedFarsi(original.toLowerCase()));
+          if (!links.some(link => link.word === target)) throw new HttpError(400, 'Reopen the original word and choose a linked meaning.');
+          word = target;
+        } else if (input.phrase === true) {
+          word = source.result.phraseCandidates[0] ?? original;
+        }
+        if (audio) {
+          const clip = await loadPronunciation(word, cfg.dict, requestController.signal).catch(() => null);
+          if (!clip) throw new HttpError(404, 'No recording available for this word.');
+          sendPronunciation(req, res, clip.bytes); return;
+        }
         if (action === 'farsi') {
           const farsi = await fetchFarsi(word.toLowerCase(), cfg.dict, requestController.signal);
           json(res, { farsi }); return;
         }
-        const neighbors = { prev: tokens[index - 1]?.[0], next: tokens[index + 1]?.[0] };
-        const local = await lookupLocal(word, cfg.dict, neighbors);
-        const phraseWord = phrase ? local.result.phraseCandidates[0] : undefined;
-        const phraseLocal = phraseWord ? await lookupLocal(phraseWord, cfg.dict) : undefined;
-        let selected = action === 'lookup-online'
-          ? await lookupOnline(phraseWord ?? word, cfg.dict, requestController.signal)
-          : action === 'lookup'
-            ? phraseLocal ? { ...phraseLocal.result, phraseCandidates: local.result.phraseCandidates } : local.result
-            : await lookup(word, cfg.dict, neighbors);
-        if (action === 'lookup-online') selected = { ...selected, phraseCandidates: local.result.phraseCandidates };
-        if (action !== 'lookup' && action !== 'lookup-online' && phraseWord) selected = await lookup(phraseWord, cfg.dict);
-        const sentence = sentenceForOccurrence(block, tokens.slice(0, index).filter(t => cleanWordToken(t[0]).toLowerCase() === word.toLowerCase()).length, word) ?? block.slice(0, 400);
+        const local = word === original ? source : await lookupLocal(word, cfg.dict);
+        let selected = local.result;
+        if (action === 'lookup-online' && cfg.dict.online && local.onlineWord) {
+          const online = await lookupOnline(local.onlineWord, cfg.dict, requestController.signal);
+          if (online.entry || !selected.entry) selected = { ...online, phraseCandidates: local.result.phraseCandidates };
+        } else if ((action === 'explain' || action === 'vocabulary') && !selected.entry) {
+          selected = await lookup(word, cfg.dict);
+        }
+        const sentence = sentenceForOccurrence(block, tokens.slice(0, index).filter(t => cleanWordToken(t[0]).toLowerCase() === original.toLowerCase()).length, original) ?? block.slice(0, 400);
         if (action === 'explain') { json(res, await explainInContext(word, selected.entry, sentence, cfg)); return; }
         if (action === 'vocabulary') {
           const sense = selected.entry?.senses[integer(input.sense ?? 0, 0, Math.max(0, (selected.entry?.senses.length ?? 1) - 1))];
@@ -297,8 +317,8 @@ export async function startWebServer(options: WebServerOptions = {}) {
         const prefs = await loadPrefs();
         const farsiEnabled = prefs.farsi ?? cfg.dict.farsi;
         const cachedFarsi = farsiEnabled ? await readCachedFarsi(word.toLowerCase()) : null;
-        const pendingOnline = action === 'lookup' && cfg.dict.online && Boolean(phraseLocal?.onlineWord ?? local.onlineWord);
-        json(res, { word, sentence, result: selected, pendingOnline, farsi: cachedFarsi ?? null, farsiPending: farsiEnabled && cachedFarsi === undefined }); return;
+        const pendingOnline = cfg.dict.online && Boolean(local.onlineWord);
+        json(res, { word, sentence, result: selected, pendingOnline, audioEnabled: cfg.dict.audio !== false, farsi: cachedFarsi ?? null, farsiPending: farsiEnabled && cachedFarsi === undefined }); return;
       }
     }
     if (method === 'GET' && route === '/api/vocabulary') { json(res, await loadVocabulary()); return; }
@@ -351,6 +371,19 @@ export async function startWebServer(options: WebServerOptions = {}) {
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     },
   };
+}
+
+function sendPronunciation(req: IncomingMessage, res: ServerResponse, bytes: Uint8Array): void {
+  res.setHeader('content-type', 'audio/mpeg');
+  res.setHeader('accept-ranges', 'bytes');
+  // Mobile browsers often probe just the first two bytes before playback.
+  const range = req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
+  if (!range) { res.end(bytes); return; }
+  const start = Number(range[1]);
+  const end = Math.min(range[2] ? Number(range[2]) : bytes.length - 1, bytes.length - 1);
+  if (start > end) { res.writeHead(416, { 'content-range': `bytes */${bytes.length}` }).end(); return; }
+  res.writeHead(206, { 'content-range': `bytes ${start}-${end}/${bytes.length}`, 'content-length': end - start + 1 });
+  res.end(bytes.subarray(start, end + 1));
 }
 
 function cookie(token: string, secure: boolean, age = 43_200): string {

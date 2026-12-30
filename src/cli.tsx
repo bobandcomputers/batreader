@@ -63,6 +63,16 @@ program
   });
 
 program
+  .command('config')
+  .aliases(['configure', 'setup'])
+  .description('run the configuration wizard for reading, word lookup and pronunciation')
+  .action(async () => {
+    await migrateLegacyDirs();
+    const { configure } = await import('./configure.js');
+    await configure();
+  });
+
+program
   .command('read')
   .argument('<file>')
   .option('--web', 'open this book in the local browser reader')

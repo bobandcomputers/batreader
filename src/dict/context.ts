@@ -1,6 +1,6 @@
 /**
  * Context-aware sense analysis — optional, LLM-backed (cfg.llm +
- * OPENAI_API_KEY). The model
+ * configured API key environment variable). The model
  * receives ONLY the word, its sentence, and dictionary senses; output is
  * strictly validated and always labeled AI-generated. Failures fall back to
  * plain dictionary content, never block it. Results are cached per
@@ -14,7 +14,7 @@ import { cacheDir, ensureDir } from '../paths.js';
 import type { AppConfig } from '../config.js';
 import type { DictEntry, ContextAnalysis } from './types.js';
 
-const PROMPT_VERSION = 'ctx-1';
+const PROMPT_VERSION = 'ctx-2';
 
 export interface ContextResult {
   analysis: ContextAnalysis | null;
@@ -22,11 +22,11 @@ export interface ContextResult {
 }
 
 export async function explainInContext(word: string, entry: DictEntry | null, sentence: string, cfg: AppConfig): Promise<ContextResult> {
-  const key = process.env.OPENAI_API_KEY;
-  if (!cfg.llm.enabled || !key) return { analysis: null, unavailable: 'Explanations are off. Enable llm.enabled and set OPENAI_API_KEY.' };
+  const key = process.env[cfg.llm.apiKeyEnv || 'OPENAI_API_KEY'];
+  if (!cfg.llm.enabled || !key) return { analysis: null, unavailable: `Explanations are off or ${cfg.llm.apiKeyEnv || 'OPENAI_API_KEY'} is unset. Run batreader config.` };
 
   // context cache: same word in a different sentence never reuses an answer
-  const cacheKey = createHash('sha1').update(`${entry?.lemma ?? word}|${sentence}|${cfg.llm.model}|${PROMPT_VERSION}`).digest('hex');
+  const cacheKey = createHash('sha1').update(`${entry?.lemma ?? word}|${sentence}|${cfg.llm.endpoint}|${cfg.llm.model}|${PROMPT_VERSION}`).digest('hex');
   const cached = await readCtxCache(cacheKey);
   if (cached) return { analysis: cached };
 
@@ -54,7 +54,7 @@ async function queryLlm(word: string, entry: DictEntry | null, sentence: string,
           { role: 'user', content: buildPrompt(word, entry, sentence) },
         ],
         temperature: 0,
-        max_tokens: 320,
+        max_tokens: 600,
       }),
       signal: ac.signal,
     });
@@ -76,6 +76,7 @@ export function buildPrompt(word: string, entry: DictEntry | null, sentence: str
       senseIndex: 'integer index into dictionary_senses, or -1 if none truly fits',
       explanation: '1-2 sentences: why this meaning fits here',
       paraphrase: 'the sentence meaning restated in plain English, max 30 words',
+      examples: 'exactly 3 short, natural example sentences using the word in the same sense it has in the supplied sentence; vary the situation and do not add unsupported factual claims',
       idiom: 'idiom/phrasal/figurative note, or empty string',
       ambiguous: 'true when more than one reading is plausible',
     },
@@ -94,6 +95,10 @@ export function parseAnalysis(content: string, word: string, sentence: string, m
   }
   const explanation = typeof obj.explanation === 'string' ? obj.explanation.trim().slice(0, 400) : '';
   if (!explanation) return null;
+  const examples = Array.isArray(obj.examples)
+    ? obj.examples.filter((value): value is string => typeof value === 'string' && Boolean(value.trim())).slice(0, 3).map(value => value.trim().slice(0, 200))
+    : [];
+  if (examples.length !== 3) return null;
   const idx = Number(obj.senseIndex);
   return {
     lemma: word,
@@ -101,6 +106,7 @@ export function parseAnalysis(content: string, word: string, sentence: string, m
     senseIndex: Number.isInteger(idx) && idx >= 0 ? idx : null,
     explanation,
     paraphrase: typeof obj.paraphrase === 'string' && obj.paraphrase.trim() ? obj.paraphrase.trim().slice(0, 240) : undefined,
+    examples,
     idiom: typeof obj.idiom === 'string' && obj.idiom.trim() ? obj.idiom.trim().slice(0, 200) : undefined,
     ambiguous: obj.ambiguous === true,
     model,

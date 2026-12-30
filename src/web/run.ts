@@ -2,6 +2,10 @@ import { spawn } from 'node:child_process';
 import QRCode from 'qrcode';
 import { startWebServer, type WebServerOptions } from './server.js';
 
+export function shouldOpenWebBrowser(options: Pick<WebServerOptions, 'lan' | 'lanHttp'> & { open?: boolean }): boolean {
+  return options.open !== false && !options.lanHttp;
+}
+
 export async function runWebReader(options: WebServerOptions & { open?: boolean; bookId?: string } = {}): Promise<void> {
   if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535)) throw new Error('Choose a port between 1 and 65535.');
   const host = await startWebServer(options).catch((error: NodeJS.ErrnoException) => {
@@ -20,7 +24,7 @@ export async function runWebReader(options: WebServerOptions & { open?: boolean;
     console.log('Keep this QR code private. It grants access to your library.\nThe host must stay awake and both devices must be on the same reachable network.');
   }
   console.log('\nPress Ctrl+C to stop the host and disconnect paired devices.\n');
-  if (options.open !== false) {
+  if (shouldOpenWebBrowser(options)) {
     const params = new URLSearchParams({ pair: host.pairingCode });
     if (options.bookId) params.set('book', options.bookId);
     const url = `${host.url}/#${params}`;

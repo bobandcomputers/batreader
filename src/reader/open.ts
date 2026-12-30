@@ -61,6 +61,8 @@ export interface OpenResult {
   warnings: string[];
 }
 
+const PDF_HEADING_FINGERPRINT = 'pdf-headings-1';
+
 interface ContentMeta { effectiveUrl: string; requestUrl: string; title?: string; author?: string; savedAt: number }
 
 /** Write just the provenance record — shared with the local-import pipeline. */
@@ -94,7 +96,9 @@ export async function openForReading(bookId: string, source: string, opts: { for
       saved = await writeContentCache(bookId, raw, { effectiveUrl: source, requestUrl: source, title: metaTitle, author: metaAuthor });
     }
   }
-  const fingerprint = sha256Hex(raw.slice(0, 65_536)) + '-' + sha256Hex(raw).slice(0, 8);
+  const kind = sniff(raw, contentTypeHint(source, opts.format));
+  const fingerprint = sha256Hex(raw.slice(0, 65_536)) + '-' + sha256Hex(raw).slice(0, 8)
+    + (kind === 'pdf' ? `-${PDF_HEADING_FINGERPRINT}` : '');
 
   const built = await buildDocument(bookId, source, raw, opts.format, metaTitle, metaAuthor, warnings, { fingerprint, saved });
   if (!opts.rawOverride) {
@@ -154,7 +158,9 @@ async function buildDocument(
       const images: DocImage[] = [];
       for (let pageOffset = 0; pageOffset < pageTexts.length; pageOffset++) {
         const pageNumber = i + pageOffset + 1;
-        blocks.push(...pageTexts[pageOffset]!.split(/\n{2,}/).map(b => b.replace(/[ \t]+/g, ' ').trim()).filter(b => b.length > 1));
+        const pageIndex = pageNumber - 1;
+        const markedPage = markPdfHeadings(pageTexts[pageOffset]!, pdf.headingSpans[pageIndex] ?? []);
+        blocks.push(...markedPage.split(/\n{2,}/).map(b => b.replace(/[ \t]+/g, ' ').trim()).filter(b => b.length > 1));
         for (let imageIndex = 0; imageIndex < (pdf.images[pageNumber - 1]?.length ?? 0); imageIndex++) {
           const image = pdf.images[pageNumber - 1]![imageIndex]!;
           if ('crop' in image) {
@@ -257,6 +263,22 @@ async function buildDocument(
     };
   }
   throw new Error(`unsupported content kind: ${kind}`);
+}
+
+function markPdfHeadings(text: string, spans: Array<{ start: number; end: number }>): string {
+  if (!spans.length) return text;
+  let result = '';
+  let cursor = 0;
+  for (const span of spans) {
+    result += text.slice(cursor, span.start);
+    if (result && !result.endsWith('\n\n')) result += result.endsWith('\n') ? '\n' : '\n\n';
+    result += `## ${text.slice(span.start, span.end).trim()}`;
+    cursor = span.end;
+    if (text[cursor] === '\n') cursor++;
+    result += '\n\n';
+  }
+  result += text.slice(cursor);
+  return result.replace(/^\n+|\n+$/g, '');
 }
 
 /* ---- local content cache: raw bytes + a meta record proving provenance ---- */

@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { lemmaCandidates, cleanWordToken, isLookupable } from '../src/dict/lemmatize.js';
+import { lemmaCandidates, cleanWordToken, isLookupable, wordLinks } from '../src/dict/lemmatize.js';
 import { wordsOfLine, paragraphOf, sentenceForOccurrence, nthOccurrenceBefore } from '../src/dict/words.js';
 import { lookup, detectPhrases } from '../src/dict/service.js';
 import { buildPrompt, parseAnalysis } from '../src/dict/context.js';
@@ -50,6 +50,77 @@ test('cleanWordToken: punctuation stripped, inner apostrophes kept, garbage reje
   assert.equal(cleanWordToken("don't"), "don't");
   assert.equal(isLookupable('42'), false);
   assert.ok(isLookupable("mother's"));
+});
+
+test('word links use the actual sense in seed, cached and online definitions', async () => {
+  const { parseWiktionaryDefinition } = await import('../src/dict/online.js');
+  const men = await lookup('Men,', offline);
+  assert.deepEqual(wordLinks('Men,', men.entry), [{ word: 'man', sense: 0 }]);
+  assert.deepEqual(wordLinks('men', (await lookup('men', offline)).entry), [{ word: 'man', sense: 0 }]);
+  const shelves = parseWiktionaryDefinition({ en: [{ partOfSpeech: 'Noun', definitions: [
+    { definition: '<a>plural</a> of <i><a href="/wiki/shelf#English">shelf</a></i>' },
+    { definition: '(rare) Plural form of &quot;shelve&quot;.' },
+    { definition: 'A plural of convenience in a sentence.' },
+    { definition: 'plural of shelves' },
+  ] }] });
+  assert.deepEqual(wordLinks('shelves', { headword: 'shelves', lemma: 'shelves', ...shelves!, fetchedAt: 0 }), [
+    { word: 'shelf', sense: 0 }, { word: 'shelve', sense: 1 },
+  ]);
+  assert.deepEqual(wordLinks('children', null, { text: 'جمع کلمه child' }).map(l => l.word), ['child']);
+  assert.deepEqual(wordLinks('lights', (await lookup('lights', offline)).entry).map(l => l.word), ['light']);
+  assert.deepEqual(wordLinks('glass', null), []);
+});
+
+test('pronunciation metadata selects English MP3s and rejects non-dictionary links', async () => {
+  const { parseWiktionaryPronunciation, recordingUrl } = await import('../src/dict/online.js');
+  const mp3 = '//upload.wikimedia.org/wikipedia/commons/transcoded/7/7c/En-us-men.ogg/En-us-men.ogg.mp3';
+  const html = `<h2 id="Translingual">Symbols</h2><span class="IPA">/other/</span>
+    <h2 id="English">English</h2><span class="IPA">/mɛn/</span>
+    <audio><source src="//other.invalid/clip.mp3"><source src="${mp3}" type="audio/mpeg"/></audio>
+    <h2 id="French">French</h2><audio src="${mp3}"></audio>`;
+  assert.deepEqual(parseWiktionaryPronunciation(html), { phonetic: '/mɛn/', audioUrl: `https:${mp3}` });
+  assert.equal(parseWiktionaryPronunciation(html.replace('id="English"', 'id="Latin"')).audioUrl, undefined);
+  assert.equal(recordingUrl('https://api.dictionaryapi.dev/media/pronunciations/en/men-us.mp3'), 'https://api.dictionaryapi.dev/media/pronunciations/en/men-us.mp3');
+  for (const url of ['http:' + mp3, 'file:///tmp/clip.mp3', 'https://upload.wikimedia.org/other.mp3', 'https://example.com/clip.mp3', 'https:' + mp3 + '.html']) {
+    assert.equal(recordingUrl(url), undefined);
+  }
+});
+
+test('a richer definition retains the singular link and audio; stale recording links fall back and cache for offline replay', async t => {
+  const { lookupOnline } = await import('../src/dict/service.js');
+  const { loadPronunciation } = await import('../src/dict/pronunciation.js');
+  const { writeCache } = await import('../src/dict/cache.js');
+  const old = 'https://api.dictionaryapi.dev/media/pronunciations/en/trees-us.mp3';
+  const clip = 'https://upload.wikimedia.org/wikipedia/commons/transcoded/1/11/En-trees.ogg/En-trees.ogg.mp3';
+  const calls: string[] = [];
+  const bytes = Buffer.from('ID3 test payload');
+  t.mock.method(globalThis, 'fetch', async (input: string | URL) => {
+    const url = String(input);
+    calls.push(url);
+    if (url === old) return new Response('missing', { status: 404 });
+    if (url === clip) return new Response(bytes, { headers: { 'content-type': 'audio/mpeg' } });
+    if (url.includes('/entries/en/')) return Response.json([{ word: 'trees', phonetic: '/triːz/', phonetics: [{ audio: old }],
+      meanings: [{ definitions: [{ definition: 'Woody plants.' }] }] }]);
+    if (url.includes('/page/html/')) return new Response(`<h2 id="English">English</h2><audio><source src="${clip}"/></audio>`);
+    if (url.includes('/page/definition/')) return Response.json({ en: [{ language: 'English', definitions: [{ definition: 'plural of tree' }] }] });
+    return Response.json([]);
+  });
+  const cfg = { ...offline, online: true };
+  const { entry } = await lookupOnline('trees', cfg);
+  assert.ok(entry);
+  assert.equal(entry.senses[0]?.definition, 'Woody plants.');
+  assert.deepEqual(wordLinks('trees', entry), [{ word: 'tree' }]);
+  assert.equal(entry.audioUrl, clip);
+  assert.ok(!calls.some(url => url.endsWith('.mp3')), 'looking up a word only fetches metadata');
+  await writeCache('trees', { ...entry, audioUrl: old });
+  const first = await loadPronunciation('“Trees,”', cfg);
+  assert.deepEqual(Buffer.from(first.bytes), bytes);
+  assert.deepEqual(calls.filter(url => url.endsWith('.mp3')), [old, clip]);
+  const count = calls.length;
+  assert.equal((await loadPronunciation('trees', offline)).file, first.file);
+  await assert.rejects(loadPronunciation('trees', { ...cfg, audio: false }), /Enable Listen/);
+  await assert.rejects(loadPronunciation('trees', cfg, AbortSignal.abort()), { name: 'AbortError' });
+  assert.equal(calls.length, count);
 });
 
 test('word model: spans, paragraph grouping, occurrence-correct sentence', () => {
@@ -136,9 +207,11 @@ test('context: prompt carries only word+sentence+senses; parser validates untrus
   assert.ok(!JSON.stringify(obj).includes('bookfind'), 'prompt must not leak unrelated content');
   assert.ok(JSON.stringify(obj).includes('brightness'));
 
-  const good = parseAnalysis('{"senseIndex":0,"explanation":"light = not heavy here","paraphrase":"her coat was not heavy","idiom":"","ambiguous":false}', 'light', 's', 'm1');
+  const good = parseAnalysis('{"senseIndex":0,"explanation":"light = not heavy here","paraphrase":"her coat was not heavy","examples":["The bag felt light.","She packed a light lunch.","This jacket is light to wear."],"idiom":"","ambiguous":false}', 'light', 's', 'm1');
   assert.equal(good?.senseIndex, 0);
   assert.equal(good?.aiGenerated, true);
+  assert.equal(good?.examples.length, 3);
+  assert.equal(parseAnalysis('{"senseIndex":0,"explanation":"fits","examples":["one"]}', 'light', 's', 'm1'), null, 'exactly three examples are required');
   assert.equal(parseAnalysis('total garbage', 'light', 's', 'm1'), null);
   assert.equal(parseAnalysis('{"senseIndex":0}', 'light', 's', 'm1'), null, 'no explanation → rejected');
 });
@@ -285,6 +358,16 @@ test('parseAbadis: strips inner tags, decodes entities, keeps ZWNJ', async () =>
   assert.equal(t.text, 'می‌شود & روشن، نمونه زده');
 });
 
+test('Abadis plural links work with unlabelled rows and the other meanings field', async () => {
+  const { parseAbadis } = await import('../src/dict/farsi.js');
+  const bare = parseAbadis(`<div id='boxWrd'><h1>feet</h1></div><hr />جمع واژه ی : foot، پاچنگال برداشتن<div id='meanTools'></div>`);
+  assert.equal(bare?.text, 'جمع واژه ی : foot، پاچنگال برداشتن');
+  assert.deepEqual(wordLinks('feet', null, bare), [{ word: 'foot' }]);
+  const labelled = parseAbadis('<b>معنی</b>: دندانها<hr /><b>معانی دیگر</b>: (جمع واژه ی: tooth) دندان ها');
+  assert.deepEqual(wordLinks('teeth', null, labelled), [{ word: 'tooth' }]);
+  assert.equal(parseAbadis(`<div id='meanTools'></div><hr />جمع واژه ی: mouse`), null);
+});
+
 test('parseAbadis: no meaning row → null', async () => {
   const { parseAbadis } = await import('../src/dict/farsi.js');
   assert.equal(parseAbadis('<html><body>nothing here</body></html>'), null);
@@ -364,6 +447,12 @@ test('parseWiktionaryDefinition: tags stripped, empty entries skipped, capped at
   assert.equal(parseWiktionaryDefinition({ en: [{ definitions: [{ definition: '' }] }] }), null);
   assert.equal(parseWiktionaryDefinition({}), null);
   assert.equal(parseWiktionaryDefinition({ en: [] }), null);
+});
+
+test('parseWiktionaryPhonetic extracts IPA spans and skips unrelated spans', async () => {
+  const { parseWiktionaryPhonetic } = await import('../src/dict/online.js');
+  assert.equal(parseWiktionaryPhonetic('<span class="label">UK</span><span class="IPA nowrap">/hɛˈloʊ/</span>'), '/hɛˈloʊ/');
+  assert.equal(parseWiktionaryPhonetic('<span class="IPA"> </span>'), undefined);
 });
 
 test('parseDatamuse: pos letter mapped, exact spelling preferred over homographs', async () => {

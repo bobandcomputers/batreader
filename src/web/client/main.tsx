@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { ChangeEvent, FormEvent, MouseEvent, ReactNode, CSSProperties } from 'react';
+import {
+  Bookmark as BookmarkIcon, BookOpen, ChevronLeft, ChevronRight, Ellipsis, House, Library as LibraryIcon,
+  List, Moon, PenLine, Plus, Search, Settings2, Sun, Volume2,
+} from 'lucide-react';
 import { readingStats, readingText } from '../../reader/reading-stats.js';
+import { wordLinks } from '../../dict/lemmatize.js';
+import type { LookupResult } from '../../dict/types.js';
 import { HighlightsList, useHighlights } from './highlights.js';
 
 type Palette = Record<string, string>;
-interface Theme { name: string; description: string; scheme: 'light' | 'dark'; palette: Palette }
+interface Theme { name: string; description: string; family?: string; scheme: 'light' | 'dark'; palette: Palette }
 interface TextAnchor { block: number; offset: number }
 interface Location { sectionId?: string; sectionIdx: number; lineOff: number; anchor?: TextAnchor }
 interface Bookmark extends Location { sectionId: string; label?: string; createdAt: number }
@@ -58,22 +64,17 @@ interface VocabularyEntry {
   review?: string;
   addedAt: number;
 }
+interface LookupTarget extends TextAnchor { sectionIdx: number; phrase?: boolean; baseWord?: string }
 interface LookupResponse {
   word: string;
   sentence: string;
-  result: {
-    entry: null | { headword: string; lemma: string; phonetic?: string; sources: string[]; partial?: boolean; senses: Array<{ pos?: string; definition: string; examples?: string[]; synonyms?: string[] }> };
-    notFound: boolean;
-    fromCache: boolean;
-    wentOnline: boolean;
-    phraseCandidates: string[];
-    note?: string;
-  };
+  result: LookupResult;
+  audioEnabled?: boolean;
   farsi?: { text: string; others?: string } | null;
   pendingOnline?: boolean;
   farsiPending?: boolean;
 }
-interface Explanation { analysis: null | { explanation: string; paraphrase?: string; idiom?: string; ambiguous?: boolean; senseIndex: number | null; aiGenerated: true }; unavailable?: string }
+interface Explanation { analysis: null | { explanation: string; paraphrase?: string; examples: string[]; idiom?: string; ambiguous?: boolean; senseIndex: number | null; aiGenerated: true }; unavailable?: string }
 interface FarsiResponse { farsi: { text: string; others?: string } | null }
 
 class ApiError extends Error {
@@ -211,6 +212,16 @@ function App() {
     root.dataset.scheme = theme.scheme;
   }, [bootstrap?.prefs.theme, bootstrap?.themes]);
 
+  useLayoutEffect(() => {
+    const prefs = loadWebPrefs();
+    const root = document.documentElement;
+    root.style.setProperty('--reading-font', fontStack(prefs.font, prefs.fontCategory));
+    root.style.setProperty('--reading-size', `${prefs.size}px`);
+    root.style.setProperty('--reading-line', prefs.line.toFixed(2));
+    root.style.setProperty('--reading-width', `${prefs.width}rem`);
+    root.style.setProperty('--reading-align', prefs.align);
+  }, []);
+
   const pairComplete = useCallback(async () => {
     pairingComplete.current = true;
     const bookId = new URLSearchParams(window.location.hash.slice(1)).get('book');
@@ -235,7 +246,6 @@ function App() {
   if (loading && !bootstrap) return <main className="page-message" role="status">Opening your library…</main>;
   if (error && !bootstrap) return <main className="page-message"><h1>Your library could not open</h1><p className="error">{error}</p><button type="button" onClick={() => { setError(''); setLoading(true); void refresh().catch(e => setError(e instanceof Error ? e.message : 'The library could not be opened.')).finally(() => setLoading(false)); }}>Try again</button></main>;
   if (!bootstrap) return null;
-
   const shared = bootstrap;
   const common = {
     bootstrap: shared,
@@ -303,23 +313,14 @@ function PairPage({ initialCode, onPaired }: { initialCode?: string; onPaired: (
   </main>;
 }
 
-const paths = {
-  search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',
-  back: 'M15 5l-7 7 7 7', next: 'M9 5l7 7-7 7',
-  bookmark: 'M6 3h12v18l-6-5-6 5z',
-  marker: 'M5 15l11-12 5 5-11 12-5-5zM6 16l-4 5h5l2-2M13 21h9',
-  more: 'M5 12h.4M12 12h.4M19 12h.4',
-  home: 'M3 10l9-8 9 8v11h-6v-7H9v7H3z',
-  shelves: 'M3 4h4v16H3zM9 4h4v16H9zM15 5l3-1 4 15-3 1z',
-  list: 'M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5',
-  book: 'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
-  add: 'M12 4v16M4 12h16',
-  settings: 'M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
-  sun: 'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2',
-  moon: 'M21 14A9 9 0 0 1 10 3a9.2 9.2 0 1 0 11 11z',
+const icons = {
+  listen: Volume2, search: Search, back: ChevronLeft, next: ChevronRight, bookmark: BookmarkIcon,
+  marker: PenLine, more: Ellipsis, home: House, shelves: LibraryIcon, list: List, book: BookOpen,
+  add: Plus, settings: Settings2, sun: Sun, moon: Moon,
 };
-function Icon({ name }: { name: keyof typeof paths }) {
-  return <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>;
+function Icon({ name }: { name: keyof typeof icons }) {
+  const Glyph = icons[name];
+  return <Glyph aria-hidden="true" size={21} strokeWidth={1.65} />;
 }
 
 let libraryEntranceShown = false;
@@ -456,7 +457,7 @@ function Library(props: {
       </>}
     </main>
     {panel === 'details' && featured && <Panel title="Book details" onClose={() => setPanel(null)}>
-      <div className="book-info">
+      {dismiss => <div className="book-info">
         <BookCover book={featured}/>
         <h3 dir="auto">{featured.title}</h3>
         {featured.author && <p dir="auto">{featured.author}</p>}
@@ -465,8 +466,8 @@ function Library(props: {
           <BookPosition book={featured} featured />
           <p className="muted small">Last read {new Date(featured.progress.updatedAt).toLocaleString()}</p>
         </>}
-        <button className="primary" onClick={() => props.onOpenBook(featured.bookId)}>{featured.progress ? 'Continue Reading' : 'Start Reading'}</button>
-      </div>
+        <button className="primary" onClick={() => dismiss(() => props.onOpenBook(featured.bookId))}>{featured.progress ? 'Continue Reading' : 'Start Reading'}</button>
+      </div>}
     </Panel>}
     {panel === 'appearance' && <Panel title="Library preferences" onClose={() => setPanel(null)}>
       <SharedAppearance bootstrap={props.bootstrap} onPrefs={props.onPrefs} />
@@ -563,33 +564,51 @@ function SharedAppearance({ bootstrap, onPrefs, includeLookup = true }: { bootst
 function ThemeChoices({ themes, selected, onSelect }: { themes: Record<string, Theme>; selected: string; onSelect: (theme: string) => void }) {
   return <div className="theme-list">
     {Object.entries(themes).map(([key, theme]) => <button type="button" key={key} className="theme-choice" aria-pressed={selected === key} onClick={() => onSelect(key)}>
-      <span><strong>{theme.name}</strong><small>{theme.description}</small></span>
+      <span className="theme-copy"><strong>{theme.name}</strong><small>{theme.description}</small><span className={`theme-scheme scheme-${theme.scheme}`}>{theme.scheme}</span></span>
       <span className="theme-swatch" aria-hidden="true" style={{ background: theme.palette.bg, borderColor: theme.palette.rule }}><i style={{ background: theme.palette.text }} /><i style={{ background: theme.palette.accent }} /></span>
     </button>)}
   </div>;
 }
 
-function Panel({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+type DismissPanel = (afterClose?: () => void) => void;
+
+function Panel({ title, onClose, children }: {
+  title: string;
+  onClose: () => void;
+  children: ReactNode | ((dismiss: DismissPanel) => ReactNode);
+}) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
     if (!dialog.open) dialog.showModal();
+    // Resolve the offscreen position before the first paint, including on
+    // browsers that don't support @starting-style for dialog backdrops.
+    dialog.getBoundingClientRect();
+    dialog.setAttribute('data-visible', '');
     return () => { if (dialog.open) dialog.close(); };
   }, []);
-  function dismiss() {
+
+  function dismiss(afterClose?: () => void) {
     const dialog = ref.current;
-    if (!dialog?.open || dialog.hasAttribute('data-closing')) return;
-    dialog.setAttribute('data-closing', '');
-    const exits = dialog.getAnimations().filter(animation => animation instanceof CSSTransition);
-    if (!exits.length) { dialog.close(); return; }
-    void Promise.allSettled(exits.map(animation => animation.finished)).then(() => {
-      if (dialog.open) dialog.close();
-    });
+    if (!dialog?.open || !dialog.hasAttribute('data-visible')) return;
+    dialog.removeAttribute('data-visible');
+    // Include ::backdrop, which clears after the slide, but ignore animations
+    // on controls inside the drawer. Reduced motion skips both transitions.
+    const exits = dialog.getAnimations({ subtree: true }).filter(animation =>
+      animation.effect instanceof KeyframeEffect && animation.effect.target === dialog);
+    const finish = () => {
+      if (!dialog.open) return;
+      dialog.close();
+      afterClose?.();
+    };
+    if (!exits.length) finish();
+    else void Promise.allSettled(exits.map(animation => animation.finished)).then(finish);
   }
+
   return <dialog ref={ref} aria-labelledby="panel-title" onClose={onClose} onCancel={event => { event.preventDefault(); dismiss(); }} onClick={event => { if (event.target === event.currentTarget) dismiss(); }}>
-    <header className="dialog-header"><h2 id="panel-title">{title}</h2><button type="button" onClick={dismiss} aria-label={`Close ${title}`}>Close</button></header>
-    <div className="dialog-body">{children}</div>
+    <header className="dialog-header"><h2 id="panel-title">{title}</h2><button type="button" onClick={() => dismiss()} aria-label={`Close ${title}`}><span aria-hidden="true">×</span></button></header>
+    <div className="dialog-body">{typeof children === 'function' ? children(dismiss) : children}</div>
   </dialog>;
 }
 
@@ -602,7 +621,7 @@ const WEB_PREFS_KEY = 'batreader.web-reader.v1';
 function loadWebPrefs(): WebPrefs {
   try {
     const saved = JSON.parse(localStorage.getItem(WEB_PREFS_KEY) ?? 'null') as Partial<WebPrefs> | null;
-    if (!saved && window.matchMedia('(max-width: 700px)').matches) return { ...DEFAULT_WEB_PREFS, size: 18, line: 1.55 };
+    if (!saved) return DEFAULT_WEB_PREFS;
     const legacyFont = saved?.font;
     const font = legacyFont === 'serif' ? 'Georgia' : legacyFont === 'sans' ? 'Arial' : legacyFont === 'system' ? 'system-ui' : cleanFontFamily(legacyFont) || DEFAULT_WEB_PREFS.font;
     const rawCategories = saved?.fontCategories && typeof saved.fontCategories === 'object' ? saved.fontCategories : {};
@@ -747,7 +766,8 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
       window.removeEventListener('keydown', onKey);
     };
   }, [opened, sectionIdx, panel, controlsPinned, remoteProgress]);
-  const lookupBase = useRef<{ sectionIdx: number; block: number; offset: number } | undefined>(undefined);
+  const lookupBase = useRef<LookupTarget | undefined>(undefined);
+  const [lookupParent, setLookupParent] = useState<string>();
 
   function installBook(result: BookResponse) {
     const external = bootstrapRef.current.progress[bookId];
@@ -886,7 +906,18 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
     '--reading-align': webPrefs.align,
   } as CSSProperties;
 
-  function changeWebPrefs(next: Partial<WebPrefs>) { setWebPrefs(current => ({ ...current, ...next })); }
+  function changeWebPrefs(next: Partial<WebPrefs>) {
+    setWebPrefs(current => {
+      const updated = { ...current, ...next };
+      const root = document.documentElement;
+      root.style.setProperty('--reading-font', fontStack(updated.font, updated.fontCategory));
+      root.style.setProperty('--reading-size', `${updated.size}px`);
+      root.style.setProperty('--reading-line', updated.line.toFixed(2));
+      root.style.setProperty('--reading-width', `${updated.width}rem`);
+      root.style.setProperty('--reading-align', updated.align);
+      return updated;
+    });
+  }
 
   function goToLocation(location: Location, save = false) {
     if (!doc) return;
@@ -904,7 +935,6 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
   function changeSection(next: number) {
     if (!doc || next < 0 || next >= doc.sections.length) return;
     const target = { sectionIdx: next, sectionId: doc.sections[next]?.stableId, lineOff: 0, anchor: { block: 0, offset: 0 } };
-    setPanel(null);
     goToLocation(target, true);
   }
 
@@ -939,23 +969,25 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
     if (!caret || !target.contains(caret.startContainer)) return;
     const offset = textOffset(target, caret.startContainer, caret.startOffset);
     const block = Number(target.dataset.block);
-    const location = { sectionIdx, block, offset };
-    lookupBase.current = location;
-    lookupAbort.current?.abort();
     setPanel('dictionary');
-    setLookupState({ status: 'loading' });
-    void requestLookup(location, false);
+    void requestLookup({ sectionIdx, block, offset });
   }
 
-  async function requestLookup(base: NonNullable<typeof lookupBase.current>, phrase: boolean) {
+  async function requestLookup(base: LookupTarget, parent?: string) {
     lookupAbort.current?.abort();
     const controller = new AbortController();
     lookupAbort.current = controller;
+    lookupBase.current = base;
+    setLookupParent(parent);
+    setLookupState({ status: 'loading' });
     try {
-      const data = await api<LookupResponse>(`/api/books/${encodeURIComponent(bookId)}/lookup`, { ...json('POST', { ...base, phrase }), signal: controller.signal });
-      if (base !== lookupBase.current) return;
-      setLookupState({ status: 'ready', data, farsiLoading: Boolean(data.farsiPending) });
-      if (data.pendingOnline) void requestOnlineLookup(base, phrase, controller.signal);
+      const path = `/api/books/${encodeURIComponent(bookId)}`;
+      const data = await api<LookupResponse>(`${path}/lookup`, { ...json('POST', base), signal: controller.signal });
+      if (controller.signal.aborted || base !== lookupBase.current) return;
+      const query = new URLSearchParams(Object.entries(base).map(([k, v]) => [k, String(v)]));
+      const audioSrc = data.audioEnabled ? `${path}/pronunciation?${query}` : undefined;
+      setLookupState({ status: 'ready', data, audioSrc, farsiLoading: Boolean(data.farsiPending) });
+      if (data.pendingOnline) void requestOnlineLookup(base, controller.signal);
       if (data.farsiPending) void requestFarsiLookup(base, controller.signal);
     } catch (reason) {
       if (controller.signal.aborted) return;
@@ -963,10 +995,10 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
     }
   }
 
-  async function requestOnlineLookup(base: NonNullable<typeof lookupBase.current>, phrase: boolean, signal: AbortSignal) {
+  async function requestOnlineLookup(base: LookupTarget, signal: AbortSignal) {
     try {
-      const data = await api<LookupResponse>(`/api/books/${encodeURIComponent(bookId)}/lookup-online`, { ...json('POST', { ...base, phrase }), signal });
-      if (base !== lookupBase.current) return;
+      const data = await api<LookupResponse>(`/api/books/${encodeURIComponent(bookId)}/lookup-online`, { ...json('POST', base), signal });
+      if (signal.aborted || base !== lookupBase.current) return;
       setLookupState(current => current.data ? { ...current, data: { ...current.data, ...data, pendingOnline: false } } : current);
     } catch (reason) {
       if (signal.aborted || base !== lookupBase.current) return;
@@ -974,10 +1006,10 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
     }
   }
 
-  async function requestFarsiLookup(base: NonNullable<typeof lookupBase.current>, signal: AbortSignal) {
+  async function requestFarsiLookup(base: LookupTarget, signal: AbortSignal) {
     try {
       const data = await api<FarsiResponse>(`/api/books/${encodeURIComponent(bookId)}/farsi`, { ...json('POST', base), signal });
-      if (base !== lookupBase.current) return;
+      if (signal.aborted || base !== lookupBase.current) return;
       setLookupState(current => current.data ? { ...current, farsiLoading: false, data: { ...current.data, farsi: data.farsi, farsiPending: false } } : current);
     } catch {
       if (signal.aborted || base !== lookupBase.current) return;
@@ -985,11 +1017,10 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
     }
   }
 
-  function runPhraseLookup() {
+  function followLookup(target?: { phrase: true } | { baseWord: string }) {
     if (!lookupBase.current) return;
-    lookupBase.current = { ...lookupBase.current };
-    setLookupState({ status: 'loading' });
-    void requestLookup(lookupBase.current, true);
+    const { sectionIdx, block, offset } = lookupBase.current;
+    void requestLookup({ sectionIdx, block, offset, ...target }, target ? lookupState.data?.word : undefined);
   }
 
   function explainWord() {
@@ -1046,11 +1077,21 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
   const label = chapter?.[1] ?? (section.page ? locationLabel(section, sectionIdx) : `${unit} ${sectionIdx + 1}`);
   const highlightButton = <button type="button" className="highlight-action" data-selecting={highlights.selecting} onPointerDown={event => { if (highlights.selecting) event.preventDefault(); }}
     onClick={() => highlights.selecting ? highlights.add() : setPanel('highlights')}>
-    <Icon name="marker"/>{highlights.selecting ? 'Highlight' : 'Highlights'}
+    <Icon name="marker"/><span className="tool-label">{highlights.selecting ? 'Highlight' : 'Highlights'}</span>
   </button>;
-  function quickTheme(name: string) {
-    void onPrefs({ theme: name }).catch(() => setToast('Could not change the theme.'));
+  function quickTheme(scheme: Theme['scheme']) {
+    const current = bootstrap.themes[bootstrap.prefs.theme];
+    if (!current) return;
+    const family = current.family ?? bootstrap.prefs.theme;
+    const match = Object.entries(bootstrap.themes).find(([key, theme]) =>
+      (theme.family ?? key) === family && theme.scheme === scheme,
+    );
+    if (match && match[0] !== bootstrap.prefs.theme) {
+      void onPrefs({ theme: match[0] }).catch(() => setToast('Could not change the theme.'));
+    }
   }
+  const activeTheme = bootstrap.themes[bootstrap.prefs.theme];
+  const activeFamily = activeTheme?.family ?? bootstrap.prefs.theme;
   return <div style={readingStyle} className={`reader-shell${webPrefs.dropCap ? ' drop-cap' : ''}${immersive && !highlights.selecting && syncStatus !== 'Could not save' ? ' immersive' : ''}`} onFocusCapture={event => {
     if (event.target.closest('.reader-header, .reader-dock')) setImmersive(false);
   }}>
@@ -1061,18 +1102,16 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
     <header className="reader-header">
       <button className="round-action" type="button" onClick={onLibrary} aria-label="Back to library" title="Back to library"><Icon name="back"/></button>
       <nav className="page-tools" aria-label="Book tools">
-        <button onClick={() => setPanel('appearance')} aria-label="Adjust reading appearance">Aa</button>
-        <button onClick={() => setPanel('contents')} aria-label="Open contents and bookmarks"><Icon name="list"/></button>
-        <button onClick={addBookmark} aria-label="Bookmark this position"><Icon name="bookmark"/></button>
+        <button onClick={() => setPanel('appearance')} aria-label="Adjust reading appearance" title="Reading settings" aria-haspopup="dialog">Aa</button>
+        <button onClick={() => setPanel('contents')} aria-label="Open contents and bookmarks" title="Contents and bookmarks" aria-haspopup="dialog"><Icon name="list"/></button>
+        <button onClick={addBookmark} aria-label="Bookmark this position" title="Bookmark this position"><Icon name="bookmark"/></button>
       </nav>
       <div className="reader-title"><strong title={doc.meta.title || 'Untitled book'}>{doc.meta.title || 'Untitled book'}</strong><span>{doc.meta.author || formatLabel(doc.format)}</span></div>
       <div className="reader-status" aria-live="polite"><span>{percentage}% read</span><span className="reader-sync-status" data-error={syncStatus === 'Could not save'}>{syncStatus || 'Not saved yet'}</span></div>
-      <nav className="reader-tools" aria-label="Reading controls">
-        <button type="button" onClick={() => setPanel('contents')} aria-label="Open contents and bookmarks"><Icon name="list"/>Contents</button>
+      <nav className="reader-tools" aria-label="More book actions">
         <button type="button" onClick={() => { setSearchRan(false); setSearchQuery(''); setPanel('search'); }} aria-label="Search this book"><Icon name="search"/>Search</button>
-        <button type="button" onClick={() => setPanel('appearance')} aria-label="Adjust reading appearance"><span className="dock-symbol" aria-hidden="true">Aa</span>Appearance</button>
-        {highlightButton}
-        <ReaderMenu {...controls} onVocabulary={() => setPanel('vocabulary')} onBookmark={addBookmark}/>
+        <button type="button" onClick={() => setPanel('highlights')} aria-label="Open highlights"><Icon name="marker"/>Highlights</button>
+        <ReaderMenu {...controls} onSearch={() => { setSearchRan(false); setSearchQuery(''); setPanel('search'); }} onVocabulary={() => setPanel('vocabulary')} onBookmark={addBookmark}/>
       </nav>
       <progress className="reader-progress" value={percentage} max="100" aria-label={`Reading progress, ${percentage}%`} />
     </header>
@@ -1094,42 +1133,62 @@ function BookReader({ bookId, bootstrap, onLibrary, onPrefs, vocabularyVersion, 
       </nav>
     </main>
 
-    <div className="reader-dock">
+    <footer className="reader-dock">
       {highlightButton}
-      <div className="page-position"><progress value={percentage} max="100" aria-label="Reading progress"/><span>{percentage}%</span><span>{unit} {sectionIdx + 1} of {doc.sections.length}</span><span title="Estimated at 220 words per minute">{minutesLeft ? `~${minutesLeft} min left` : formatLabel(doc.format)}</span></div>
+      <div className="page-position">
+        <progress value={percentage} max="100" aria-label="Reading progress"/>
+        <span>{percentage}%</span>
+        <span>{unit} {sectionIdx + 1} of {doc.sections.length}</span>
+        <span title="Estimated at 220 words per minute">{minutesLeft ? `~${minutesLeft} min left` : formatLabel(doc.format)}</span>
+      </div>
       <nav className="page-options" aria-label="Reading controls">
-        <button aria-label="Paper theme" aria-pressed={bootstrap.prefs.theme === 'paper'} onClick={() => quickTheme('paper')}><Icon name="sun"/></button>
+        <button aria-label={`Light theme (${activeFamily})`} title={`Switch ${activeFamily} to its light variant`} aria-pressed={activeTheme?.scheme === 'light'} onClick={() => quickTheme('light')}><Icon name="sun"/></button>
         <ReaderMenu {...controls} onVocabulary={() => setPanel('vocabulary')} onSearch={() => { setSearchRan(false); setSearchQuery(''); setPanel('search'); }}/>
-        <button aria-label="Night theme" aria-pressed={bootstrap.prefs.theme === 'sepia'} onClick={() => quickTheme('sepia')}><Icon name="moon"/></button>
+        <button aria-label={`Dark theme (${activeFamily})`} title={`Switch ${activeFamily} to its dark variant`} aria-pressed={activeTheme?.scheme === 'dark'} onClick={() => quickTheme('dark')}><Icon name="moon"/></button>
       </nav>
-    </div>
+    </footer>
     {toast && <div className="reader-toast" role="status">{toast}</div>}
 
     {panel === 'highlights' && <Panel title="Highlights" onClose={() => setPanel(null)}>
-      <HighlightsList sections={doc.sections} highlights={highlights} onJump={(index, anchor) => {
-        setPanel(null);
-        goToLocation({ sectionIdx: index, sectionId: doc.sections[index]?.stableId, lineOff: 0, anchor }, true);
-      }}/>
+      {dismiss => <HighlightsList sections={doc.sections} highlights={highlights} onJump={(index, anchor) =>
+        dismiss(() => goToLocation({ sectionIdx: index, sectionId: doc.sections[index]?.stableId, lineOff: 0, anchor }, true))}/>}
     </Panel>}
     {panel === 'appearance' && <Panel title="Reading settings" onClose={() => setPanel(null)}>
       <ReadingSettings bootstrap={bootstrap} onPrefs={onPrefs} value={webPrefs} onChange={changeWebPrefs} preview={readingText(section.blocks.find(block => !block.startsWith('## ') && block.length > 60) ?? section.blocks[0] ?? section.title ?? '')} />
     </Panel>}
     {panel === 'contents' && <Panel title="Contents and bookmarks" onClose={() => setPanel(null)}>
-      <ol className="contents-list">
-        {doc.toc.length > 0 ? doc.toc.map((item, index) => <li key={`${item.sectionIdx}-${index}`}><button type="button" aria-current={item.sectionIdx === sectionIdx ? 'location' : undefined} onClick={() => changeSection(item.sectionIdx)}>{item.title}</button></li>) : doc.sections.map((item, index) => <li key={item.stableId}><button type="button" aria-current={index === sectionIdx ? 'location' : undefined} onClick={() => changeSection(index)}>{locationLabel(item, index)}</button></li>)}
-      </ol>
-      {bookmarks.length > 0 && <section className="panel-subsection"><h3>Bookmarks</h3><ol className="contents-list">{bookmarks.map((bookmark, index) => <li key={`${bookmark.createdAt}-${index}`}><button type="button" onClick={() => { setPanel(null); goToLocation(bookmark); }}>{bookmark.label || locationLabel(doc.sections[bookmark.sectionIdx], bookmark.sectionIdx)}</button></li>)}</ol></section>}
-      {bookmarks.length === 0 && <p className="muted">No bookmarks in this book yet.</p>}
+      {dismiss => <>
+        <ol className="contents-list">
+          {doc.toc.length > 0 ? doc.toc.map((item, index) => <li key={`${item.sectionIdx}-${index}`}>
+            <button type="button" aria-current={item.sectionIdx === sectionIdx ? 'location' : undefined} onClick={() => dismiss(() => changeSection(item.sectionIdx))}>{item.title}</button>
+          </li>) : doc.sections.map((item, index) => <li key={item.stableId}>
+            <button type="button" aria-current={index === sectionIdx ? 'location' : undefined} onClick={() => dismiss(() => changeSection(index))}>{locationLabel(item, index)}</button>
+          </li>)}
+        </ol>
+        {bookmarks.length > 0 && <section className="panel-subsection"><h3>Bookmarks</h3><ol className="contents-list">
+          {bookmarks.map((bookmark, index) => <li key={`${bookmark.createdAt}-${index}`}>
+            <button type="button" onClick={() => dismiss(() => goToLocation(bookmark))}>{bookmark.label || locationLabel(doc.sections[bookmark.sectionIdx], bookmark.sectionIdx)}</button>
+          </li>)}
+        </ol></section>}
+        {bookmarks.length === 0 && <p className="muted">No bookmarks in this book yet.</p>}
+      </>}
     </Panel>}
     {panel === 'search' && <Panel title="Search this book" onClose={() => setPanel(null)}>
-      <form className="search-form" onSubmit={event => { event.preventDefault(); setSearchRan(true); }}>
-        <div><label htmlFor="book-search">Find a word or phrase</label><input id="book-search" type="search" value={searchQuery} onChange={event => setSearchQuery(event.target.value)} autoFocus /></div>
-        <button className="primary" type="submit">Search</button>
-      </form>
-      {!searchRan ? <p className="muted">Search the text stored with this book.</p> : searchQuery.trim().length < 2 ? <p role="status">Enter at least two characters.</p> : searchResults.length === 0 ? <p role="status">No matches in this book.</p> : <div className="search-results" aria-live="polite">{searchResults.map((result, index) => <button className="search-result" type="button" key={`${result.sectionIdx}-${result.block}-${index}`} onClick={() => { setPanel(null); goToLocation({ sectionIdx: result.sectionIdx, sectionId: doc.sections[result.sectionIdx]?.stableId, lineOff: 0, anchor: { block: result.block, offset: result.offset } }); }}><strong>{locationLabel(doc.sections[result.sectionIdx], result.sectionIdx)}</strong>{result.excerpt}</button>)}</div>}
+      {dismiss => <>
+        <form className="search-form" onSubmit={event => { event.preventDefault(); setSearchRan(true); }}>
+          <div><label htmlFor="book-search">Find a word or phrase</label><input id="book-search" type="search" value={searchQuery} onChange={event => setSearchQuery(event.target.value)} autoFocus /></div>
+          <button className="primary" type="submit">Search</button>
+        </form>
+        {!searchRan ? <p className="muted">Search the text stored with this book.</p> : searchQuery.trim().length < 2 ? <p role="status">Enter at least two characters.</p> : searchResults.length === 0 ? <p role="status">No matches in this book.</p> : <div className="search-results" aria-live="polite">
+          {searchResults.map((result, index) => <button className="search-result" type="button" key={`${result.sectionIdx}-${result.block}-${index}`} onClick={() => dismiss(() => goToLocation({
+            sectionIdx: result.sectionIdx, sectionId: doc.sections[result.sectionIdx]?.stableId, lineOff: 0, anchor: { block: result.block, offset: result.offset },
+          }))}><strong>{locationLabel(doc.sections[result.sectionIdx], result.sectionIdx)}</strong>{result.excerpt}</button>)}
+        </div>}
+      </>}
     </Panel>}
     {panel === 'dictionary' && <Panel title="Word lookup" onClose={() => setPanel(null)}>
-      <DictionaryPanel state={lookupState} loading={lookupState.status === 'loading'} onPhrase={runPhraseLookup} onExplain={explainWord} onSave={saveWord} />
+      {lookupParent && <button className="lookup-back" type="button" onClick={() => followLookup()}><Icon name="back"/>Back to “{lookupParent}”</button>}
+      <DictionaryPanel state={lookupState} onBase={lookupParent ? undefined : baseWord => followLookup({ baseWord })} onPhrase={() => followLookup({ phrase: true })} onExplain={explainWord} onSave={saveWord} />
     </Panel>}
     {panel === 'vocabulary' && <Panel title="Vocabulary" onClose={() => setPanel(null)}>
       <VocabularyPanel version={vocabularyVersion} />
@@ -1171,7 +1230,7 @@ function ReaderMenu({ onSearch, onVocabulary, onBookmark, controlsPinned, onTogg
   }
 
   return <details ref={more} className="reader-more" onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}>
-    <summary aria-label="More reading controls">{onSearch ? <Icon name="settings"/> : 'More'}</summary>
+    <summary aria-label="More reading controls" title="More reading controls">{onSearch ? <Icon name="settings"/> : 'More'}</summary>
     <div className="reader-more-menu">
       {onSearch && <button type="button" onClick={() => { closeMore(); onSearch(); }}>Search this book</button>}
       <button type="button" onClick={() => { closeMore(); onVocabulary(); }}>Saved words</button>
@@ -1456,25 +1515,66 @@ function RangeSetting({ id, label, value, min, max, step = 1, suffix = '', forma
   </div>;
 }
 
-function DictionaryPanel({ state, loading, onPhrase, onExplain, onSave }: { state: LookupState; loading: boolean; onPhrase: () => void; onExplain: () => void; onSave: (sense: number) => void }) {
+function ListenButton({ word, src }: { word: string; src: string }) {
+  const player = useRef<HTMLAudioElement | null>(null);
+  const [status, setStatus] = useState<'idle' | 'loading' | 'playing' | 'error'>('idle');
+  function stop() {
+    const audio = player.current;
+    player.current = null;
+    if (!audio) return;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+  }
+  useEffect(() => stop, []);
+  function toggle() {
+    if (player.current) { stop(); setStatus('idle'); return; }
+    const audio = new Audio(src);
+    player.current = audio;
+    setStatus('loading');
+    audio.onplaying = () => { if (player.current === audio) setStatus('playing'); };
+    audio.onended = () => { if (player.current === audio) { stop(); setStatus('idle'); } };
+    const fail = () => { if (player.current === audio) { stop(); setStatus('error'); } };
+    audio.onerror = fail;
+    void audio.play().catch(fail);
+  }
+  const active = status === 'loading' || status === 'playing';
+  return <>
+    <button className="listen-button" type="button" onClick={toggle} aria-label={`${active ? 'Stop' : 'Listen to'} ${word}`}>
+      <Icon name="listen"/>{status === 'loading' ? 'Loading…' : active ? 'Stop' : 'Listen'}
+    </button>
+    {status === 'error' && <span className="muted small" role="status">Pronunciation unavailable. Try again later.</span>}
+  </>;
+}
+
+function DictionaryPanel({ state, onBase, onPhrase, onExplain, onSave }: { state: LookupState; onBase?: (word: string) => void; onPhrase: () => void; onExplain: () => void; onSave: (sense: number) => void }) {
   const [expanded, setExpanded] = useState(false);
-  if (state.status === 'loading' || loading) return <p role="status">Looking up the word…</p>;
+  if (state.status === 'loading') return <p role="status">Looking up the word…</p>;
   if (state.status === 'error') return <p className="error-box" role="alert">{state.error}</p>;
   const data = state.data;
   if (!data) return <p>Select a word in the book to look it up.</p>;
   const onlinePending = data.pendingOnline === true;
   const entry = data.result.entry;
+  const links = onBase ? wordLinks(data.word, entry, data.farsi) : [];
+  function baseLink(sense?: number) {
+    const link = links.find(item => item.sense === sense);
+    return link && <button type="button" className="lookup-link" onClick={() => { setExpanded(false); onBase?.(link.word); }}>Look up “{link.word}”<Icon name="next"/></button>;
+  }
   return <>
-    <h3 className="dictionary-word">{entry?.headword ?? data.word}</h3>
-    {entry?.phonetic && <p className="muted">{entry.phonetic}</p>}
+    <div className="dictionary-heading">
+      <h3 className="dictionary-word" aria-live="polite">{data.word}</h3>
+      {state.audioSrc && <ListenButton key={state.audioSrc} src={state.audioSrc} word={data.word}/>}
+    </div>
+    {entry?.phonetic && <p className="dictionary-phonetic">{entry.phonetic}</p>}
+    {baseLink()}
     {onlinePending && <p className="muted" role="status">Checking online dictionaries…</p>}
     {expanded && <blockquote className="sentence">{data.sentence}</blockquote>}
     {entry ? <>
       {entry.partial && <p className="muted">This dictionary result may be incomplete.</p>}
-      {(expanded ? entry.senses : entry.senses.slice(0, 1)).map((sense, index) => <section className="sense" key={`${sense.pos}-${index}`}>
-        <h3>{sense.pos || `Meaning ${index + 1}`}</h3>
-        <p>{sense.definition}</p>
-        {expanded && sense.examples?.map((example, i) => <p className="muted small" key={i}>{example}</p>)}
+      {entry.senses.map((sense, index) => <section className="sense" key={`${sense.pos}-${index}`}>
+        <p className="sense-definition"><span className={`part-of-speech pos-${(sense.pos || 'meaning').toLowerCase().replace(/[^a-z]+/g, '-')}`}>{sense.pos || `Meaning ${index + 1}`}</span><span>{sense.definition}</span></p>
+        {baseLink(index)}
+        {sense.examples?.length ? <details className="sense-examples"><summary>Examples ({sense.examples.length})</summary><ul>{sense.examples.map((example, i) => <li key={i}>{example}</li>)}</ul></details> : !links.some(link => link.sense === index) && <p className="sense-example-missing">Examples unavailable for this meaning</p>}
         {expanded && sense.synonyms?.length ? <p className="muted small">Similar: {sense.synonyms.join(', ')}</p> : null}
         <button type="button" disabled={state.saving} onClick={() => onSave(index)}>Save this meaning</button>
         {state.savedSense === index && <p role="status">{state.saved}</p>}
@@ -1486,16 +1586,14 @@ function DictionaryPanel({ state, loading, onPhrase, onExplain, onSave }: { stat
     {data.farsi && <section className="translation"><h3>Persian</h3><p className="farsi-text" lang="fa" dir="rtl">{data.farsi.text}</p>{data.farsi.others && <p className="farsi-text muted" lang="fa" dir="rtl">{data.farsi.others}</p>}</section>}
     <button type="button" className="lookup-toggle" aria-expanded={expanded} onClick={event => {
       setExpanded(!expanded);
-      event.currentTarget.closest('dialog')?.scrollTo(0, 0);
+      event.currentTarget.closest('.dialog-body')?.scrollTo(0, 0);
     }}>{expanded ? 'Show less' : `Full entry and context${entry && entry.senses.length > 1 ? ` (${entry.senses.length} meanings)` : ''}`}</button>
-    {expanded && <>
-    <div className="dictionary-actions"><button type="button" disabled={state.explaining} onClick={onExplain}>{state.explaining ? 'Explaining…' : 'Explain in this sentence'}</button></div>
-    {state.explanation?.analysis ? <section className="explanation"><h3>Context explanation · AI generated</h3><p>{state.explanation.analysis.explanation}</p>{state.explanation.analysis.paraphrase && <p><strong>In other words:</strong> {state.explanation.analysis.paraphrase}</p>}{state.explanation.analysis.idiom && <p>{state.explanation.analysis.idiom}</p>}</section> : state.explanation?.unavailable ? <p className="muted small" role="status">{state.explanation.unavailable}</p> : null}
-    </>}
+    <div className="dictionary-actions"><button type="button" className="primary" disabled={state.explaining} onClick={onExplain}>{state.explaining ? 'Explaining…' : 'Explain this word in context'}</button></div>
+    {state.explanation?.analysis ? <section className="explanation"><h3>Context explanation · AI generated</h3><p>{state.explanation.analysis.explanation}</p>{state.explanation.analysis.paraphrase && <p><strong>In other words:</strong> {state.explanation.analysis.paraphrase}</p>}{state.explanation.analysis.idiom && <p>{state.explanation.analysis.idiom}</p>}<h4>Three more examples</h4><ol>{state.explanation.analysis.examples.map((example, i) => <li key={i}>{example}</li>)}</ol></section> : state.explanation?.unavailable ? <p className="muted small" role="status">{state.explanation.unavailable}</p> : null}
   </>;
 }
 
-type LookupState = { status: 'idle' | 'loading' | 'error' | 'ready'; data?: LookupResponse; error?: string; explanation?: Explanation; explaining?: boolean; saved?: string; savedSense?: number; saving?: boolean; farsiLoading?: boolean };
+type LookupState = { status: 'idle' | 'loading' | 'error' | 'ready'; data?: LookupResponse; audioSrc?: string; error?: string; explanation?: Explanation; explaining?: boolean; saved?: string; savedSense?: number; saving?: boolean; farsiLoading?: boolean };
 
 function VocabularyPanel({ version }: { version: number }) {
   const [entries, setEntries] = useState<VocabularyEntry[]>([]);
@@ -1586,7 +1684,7 @@ function scrollToLocation(location: Location): void {
   const element = document.querySelector<HTMLElement>(`.book-text [data-block="${location.anchor?.block ?? 0}"]`);
   if (!element) { window.scrollTo({ top: 0, behavior: 'instant' }); return; }
   const headerBottom = document.querySelector<HTMLElement>('.reader-header')?.offsetHeight ?? 0;
-  const topInset = headerBottom + 16;
+  const topInset = headerBottom + (window.matchMedia('(max-width: 768px)').matches ? 2 : 16);
   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
   let node = walker.nextNode();
   let offset = Math.max(0, location.anchor?.offset ?? 0);
@@ -1647,6 +1745,7 @@ function guessFontCategory(family: string): FontCategory {
 
 function fontStack(family: string, category: FontCategory): string {
   const safe = cleanFontFamily(family) || (category === 'serif' ? 'Georgia' : 'Arial');
+  if (safe === 'system-ui') return 'system-ui, sans-serif';
   const quoted = safe.replace(/["\\]/g, '\\$&');
   return `"${quoted}", ${category === 'serif' ? 'serif' : 'sans-serif'}`;
 }

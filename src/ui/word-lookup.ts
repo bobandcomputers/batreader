@@ -240,7 +240,7 @@ export function findWordOnPage(
 export type PanelState =
   | { kind: 'loading'; word: string }
   | { kind: 'entry'; word: string; lemma: string; result: import('../dict/types.js').LookupResult; senseIdx: number; sentence: string; farsi?: import('../dict/types.js').FarsiTranslation }
-  | { kind: 'notfound'; word: string; note?: string; farsi?: import('../dict/types.js').FarsiTranslation };
+  | { kind: 'notfound'; word: string; sentence: string; note?: string; farsi?: import('../dict/types.js').FarsiTranslation };
 
 /**
  * Reading anchor across a reflow (panel open narrows the column; width/font

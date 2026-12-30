@@ -14,7 +14,8 @@ import { lineForAnchor } from '../src/reader/position.js';
 import { loadProgress } from '../src/reader/persistence.js';
 import { visualWidth } from '../src/util/text.js';
 import { pdfPages } from '../src/verify/pdf.js';
-import { hasPoppler, makePdfWithVectorFigure } from './pdf-figure.js';
+import { detectPdfHeadingSpans, type PdfTextLine } from '../src/verify/pdf-headings.js';
+import { hasPoppler, makePdfWithStyledHeading, makePdfWithVectorFigure } from './pdf-figure.js';
 
 function makeEpub(): Promise<Uint8Array> {
   const zip = new JSZip();
@@ -164,6 +165,16 @@ test('EPUB keeps illustrated pages and shows a split chapter heading once, with 
     assert.ok(out.doc.sections[0].blocks.join(' ').includes('Words words'));
   });
 
+  test('PDF heading detection allows a normal body line step after a heading', () => {
+    const lines: PdfTextLine[] = [
+      { text: 'Body paragraph before the heading.', y: 200, start: 0, end: 34, size: 10, bold: false },
+      { text: 'The previous paragraph continues here.', y: 182, start: 35, end: 73, size: 10, bold: false },
+      { text: '1.2.1 Access Networks', y: 150, start: 74, end: 95, size: 13, bold: false },
+      { text: 'The paragraph after the heading begins here.', y: 132, start: 96, end: 140, size: 10, bold: false },
+    ];
+    assert.deepEqual(detectPdfHeadingSpans(lines), [{ start: 74, end: 95 }]);
+  });
+
   test('a progress read waits for the just-queued save', async (ctx) => {
     const state = await mkdtemp(path.join(tmpdir(), 'batreader-progress-'));
     const prev = process.env.BATREADER_STATE;
@@ -233,6 +244,15 @@ test('PDF sections keep body text as text and extract embedded images separately
   assert.equal(withJpeg.doc.sections[0]!.images?.length, 1);
   assert.equal(withJpeg.doc.sections[0]!.images?.[0]?.mediaType, 'image/png');
   assert.equal(withJpeg.doc.sections[0]!.images?.[0]?.width, 64);
+});
+
+test('PDF headings use font size without promoting ordinary figure text', async () => {
+  const { doc } = await openForReading('pdf-styled-heading', 'fixture.pdf', { rawOverride: makePdfWithStyledHeading() });
+  assert.deepEqual(doc.sections[0]!.blocks, [
+    'The network carries packets between connected hosts.\nRouters inspect addresses before forwarding each packet.',
+    '## Network Layer',
+    'This layer provides logical addressing across multiple links.\nIt also selects routes through the network.',
+  ]);
 });
 
 test('PDF vector figures are cropped into separate image assets while captions remain text', async t => {

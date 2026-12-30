@@ -16,6 +16,23 @@ Open **batreader Web** from your apps, or open a new terminal and run `batreader
 
 Prefer the terminal? Run `batreader` and press `?` for the keyboard guide. Check your installation with `batreader --version`.
 
+## Configure batreader
+
+Run `batreader config` to choose a theme, terminal mouse controls, reading speeds, online English lookup, recorded pronunciations, Persian translations and optional AI explanations. Press **Enter** to keep a setting. Review your choices and type **y** to save, or **q** to cancel. You can run the wizard again at any time.
+
+## Look up and hear a word
+
+Click or tap a word. In the terminal you can also press **w**, type the first few letters and press **Enter**.
+
+| Action | Terminal dictionary | Browser |
+| --- | --- | --- |
+| Hear the word or stop playback | **a** | **Listen** or **Stop** |
+| Follow a definition such as “plural of man” | **Enter** on the linked meaning | **Look up “man”** |
+| Return to the original word | **Esc** | **Back to “men”** |
+| Save the displayed meaning with the original sentence | **s** | **Save this meaning** |
+
+In the terminal, use **,** and **.** to switch meanings. You can also click the actions in the dictionary. Pronunciations are recorded English speech from Wiktionary (Wikimedia Commons) and Free Dictionary API. Availability varies by word. The first listen needs an internet connection; recordings are cached for replay offline. See [pronunciation setup](docs/installation.md#word-pronunciation) for terminal audio players.
+
 ## Update or uninstall
 
 Close batreader and stop any running browser reader with `Ctrl+C`. To update, run the latest installer again. To uninstall, open a terminal and run:
@@ -40,7 +57,7 @@ Put your phone and the computer with your books on the same trusted local networ
 batreader web --lan-http
 ```
 
-Scan the QR code printed in the terminal with your phone. Your phone opens the paired library in its browser. Keep the computer awake and leave batreader running while you read. Press `Ctrl+C` in the computer's terminal to stop.
+Scan the QR code printed in the terminal with your phone. The LAN command leaves the host browser closed, and your phone opens the paired library in its browser. Keep the computer awake and leave batreader running while you read. Press `Ctrl+C` in the computer's terminal to stop.
 
 <img src="docs/screenshots/mobile-reader.png" alt="The Time Machine open in batreader's phone reader, with the reading page and controls visible" width="390">
 

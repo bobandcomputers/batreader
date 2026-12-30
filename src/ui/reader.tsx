@@ -27,7 +27,8 @@ import { explainInContext } from '../dict/context.js';
 import { fetchFarsi } from '../dict/farsi.js';
 import { loadVocabulary, saveVocabEntry, removeVocabEntry, setVocabNote, type VocabEntry } from '../dict/notebook.js';
 import { sentenceForOccurrence, nthOccurrenceBefore, paragraphOf, wordsOfLine, type LineWord } from '../dict/words.js';
-import { cleanWordToken } from '../dict/lemmatize.js';
+import { cleanWordToken, wordLinks } from '../dict/lemmatize.js';
+import { listen } from './audio.js';
 import type { ContextAnalysis } from '../dict/types.js';
 import { moveWordCursor, findWordOnPage, firstLookupableFrom, wordAt, neighborsOf, reflowAnchor, reflowLine, reflowWord, revealExplainScroll, type WordCursor, type PanelState } from './word-lookup.js';
 import { frameBottom, frameRow, frameTop } from './frame.js';
@@ -66,6 +67,11 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
   const screenReader = useIsScreenReaderEnabled();
   const [panel, setPanel] = useState<PanelState | null>(null);
   const [panelScroll, setPanelScroll] = useState(0);
+  const [lookupParent, setLookupParent] = useState<{ panel: PanelState; scroll: number; analysis: ContextAnalysis | null; note?: string }>();
+  const [audioEnabled, setAudioEnabled] = useState(true);
+  const [playing, setPlaying] = useState(false);
+  const [audioError, setAudioError] = useState('');
+  const playback = useRef<AbortController | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(initialSidebarOpen ?? false);
   const [sidebarScroll, setSidebarScroll] = useState(0);
   const [mouseOn, setMouseOn] = useState(true);
@@ -175,6 +181,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
       if (prefs.scrollLps && prefs.scrollLps >= 2) setLps(prefs.scrollLps);
       if (prefs.fontPt && prefs.fontPt >= 6) setFontPt(prefs.fontPt);
       setFarsiOn(prefs.farsi ?? cfg.dict.farsi);
+      setAudioEnabled(cfg.dict.audio !== false);
       if (typeof prefs.mouse === 'boolean') setMouseOn(prefs.mouse);
       const rec = await loadProgress(sourceDoc.bookId);
       if (done) return;
@@ -526,6 +533,42 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
 
   /* ---- dictionary: word selection, lookup panel, vocabulary notebook ---- */
 
+  const baseWord = panel && panel.kind !== 'loading' && !lookupParent
+    ? wordLinks(panel.word, panel.kind === 'entry' ? panel.result.entry : null, farsiOn ? panel.farsi : null)
+      .find(link => link.sense === undefined || (panel.kind === 'entry' && link.sense === panel.senseIdx))?.word
+    : undefined;
+
+  useEffect(() => {
+    setPlaying(false);
+    setAudioError('');
+    return () => { playback.current?.abort(); playback.current = null; };
+  }, [panel?.word]);
+
+  function toggleAudio(): void {
+    if (!panel || !audioEnabled) return;
+    if (playback.current) { playback.current.abort(); playback.current = null; setPlaying(false); return; }
+    const controller = new AbortController();
+    playback.current = controller;
+    setAudioError('');
+    setPlaying(true);
+    void listen(panel.word, controller.signal).catch(error => {
+      if (!controller.signal.aborted) setAudioError(error instanceof Error ? error.message : 'Pronunciation unavailable.');
+    }).finally(() => {
+      if (playback.current === controller) { playback.current = null; setPlaying(false); }
+    });
+  }
+
+  function backToWord(): void {
+    if (!lookupParent) return;
+    lookupSeq.current++;
+    setPanel(lookupParent.panel);
+    setPanelScroll(lookupParent.scroll);
+    setAnalysis(lookupParent.analysis);
+    setAnalysisNote(lookupParent.note);
+    setLookupParent(undefined);
+    setNotice('');
+  }
+
   function wordInput(input: string, key: Key): void {
     // With the panel open, modified arrows resize the text column while plain
     // arrows keep browsing the selected word.
@@ -543,6 +586,9 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
       return;
     }
     if (panel) {
+      if (input === 'a') { toggleAudio(); return; }
+      if (lookupParent && (key.escape || key.backspace)) { backToWord(); return; }
+      if (key.return && baseWord) { void translateAt(wordCursor, 'base'); return; }
       if (input === '[') { setPanelScroll((s) => Math.max(0, s - panelHeight())); return; }
       if (input === ']') { setPanelScroll((s) => Math.min(panelMaxScroll(), s + panelHeight())); return; }
       if (key.pageUp || input === 'k' || input === 'K') { setPanelScroll((s) => Math.max(0, s - (key.pageUp ? panelHeight() : 1))); return; }
@@ -600,15 +646,18 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
     return { word: hit.word.text, sentence: sentence.replace(/(^| )## /g, '$1') };
   }
 
-  async function translateAt(cursor: WordCursor, action: 'define' | 'explain' | 'phrase' = 'define'): Promise<void> {
+  async function translateAt(cursor: WordCursor, action: 'define' | 'explain' | 'phrase' | 'base' = 'define'): Promise<void> {
     setWordBuf('');
-    const sel = action !== 'define' && panel?.kind === 'entry' ? panel : selectionAt(cursor);
+    const sel = action !== 'define' && panel && panel.kind !== 'loading' ? panel : selectionAt(cursor);
     if (!sel) { setNotice('Select a word first.'); return; }
     const neighbors = neighborsOf(lines, cursor);
     const word = action === 'phrase'
       ? (panel?.kind === 'entry' ? panel.result.phraseCandidates : detectPhrases(sel.word, neighbors))[0]
-      : sel.word;
+      : action === 'base' ? baseWord : sel.word;
     if (!word) { setNotice('No phrase found here.'); return; }
+    if (action === 'base' && panel) {
+      setLookupParent({ panel, scroll: panelScroll, analysis, note: analysisNote });
+    } else if (action !== 'explain') setLookupParent(undefined);
     const seq = ++lookupSeq.current;
     setNotice('');
     setPanel({ kind: 'loading', word });
@@ -617,19 +666,21 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
     setAnalysisNote(undefined);
     try {
       const cfg = await loadConfig();
-      const res = await lookup(word, cfg.dict, action === 'phrase' ? undefined : neighbors);
+      if (seq !== lookupSeq.current) return;
+      setAudioEnabled(cfg.dict.audio !== false);
+      const res = await lookup(word, cfg.dict, action === 'base' || action === 'phrase' || (lookupParent && action === 'explain') ? undefined : neighbors);
       if (seq !== lookupSeq.current) return; // a newer selection superseded this one
       if (res.entry && res.entry.senses.length) {
         const lemma = res.entry.lemma;
         setPanel({ kind: 'entry', word, lemma, result: res, senseIdx: 0, sentence: sel.sentence });
         if (action === 'explain') void runExplain(word, res.entry, sel.sentence, cfg);
       } else {
-        setPanel({ kind: 'notfound', word, note: res.note });
+        setPanel({ kind: 'notfound', word, sentence: sel.sentence, note: res.note });
       }
     } catch (e) {
       // a failed lookup is a message, never a broken reader
       if (seq === lookupSeq.current) {
-        setPanel({ kind: 'notfound', word, note: `Lookup failed. ${e instanceof Error ? e.message.slice(0, 120) : String(e)}` });
+        setPanel({ kind: 'notfound', word, sentence: sel.sentence, note: `Lookup failed. ${e instanceof Error ? e.message.slice(0, 120) : String(e)}` });
       }
     }
   }
@@ -665,7 +716,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
   async function saveSelection(): Promise<void> {
     if (panel?.kind === 'loading') { setNotice('Wait for the definition to load.'); return; }
     const entryPanel = panel?.kind === 'entry' ? panel : null;
-    const sel = entryPanel ?? selectionAt(wordCursor);
+    const sel = panel ?? selectionAt(wordCursor);
     if (!sel) { setNotice('Select a word first.'); return; }
     // Quick-save can use an existing definition without starting an online lookup.
     const entry = panel ? entryPanel?.result.entry : (await lookup(sel.word, { ...(await loadConfig()).dict, online: false })).entry;
@@ -751,7 +802,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
     }
     const heading = line.startsWith('## ');
     const display = heading ? line.slice(3) : line;
-    const style = !heading ? t.text : absLine === 0 ? t.label : t.heading;
+    const style = !heading ? t.text : absLine === 0 ? t.label : t.subheading;
     const word = mode === 'word' && absLine === wordCursor.line ? wordsOfLine(line)[wordCursor.word] : null;
     if (word) {
       const start = Math.max(0, word.start - (heading ? 3 : 0));
@@ -1059,6 +1110,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
     setSecIdx(idx);
     setLineOff(0);
     setPanel(null);
+    setLookupParent(undefined);
     setAnalysis(null);
     setAnalysisNote(undefined);
     setWordBuf('');
@@ -1222,7 +1274,19 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
     }
     if (e.kind !== 'down') return;
     stopSmoothScroll();
-    if (g.popupLookup) return;
+    if (g.panelOpen) {
+      const left = g.popupLookup ? g.frameLeft + Math.floor((g.frameW - g.panelW) / 2) : cols - g.margin - g.panelW;
+      if (e.x >= left && e.x < left + g.panelW) {
+        const content = panelContent();
+        const height = Math.min(content.lines.length, panelHeight());
+        const top = g.header + (g.popupLookup ? Math.max(0, Math.floor((g.frameH - height - 3) / 2)) : 0);
+        const row = e.y - top - 1;
+        const start = Math.min(panelScroll, content.lines.length - height);
+        if (row >= 0 && row < height) content.actions.get(start + row)?.();
+        return;
+      }
+      if (g.popupLookup) return;
+    }
     if (overSidebar) {
       // sidebar column: rows start below the frame's top edge
       const row = e.y - g.header - 1;
@@ -1366,7 +1430,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
     if (mode === 'search') return bar(['Enter', 'Find'], [], ['Esc', 'Cancel']);
     if (mode === 'rsvp') return bar(['Space', rsvp?.playing ? 'Pause' : 'Play'], [['←→', 'Step'], ['↑↓', 'Speed'], ['?', 'Help']], ['Esc', 'Back']);
     if (mode === 'word') return panel
-      ? bar(['s', 'Save'], [['j/k', 'Scroll'], ['e', 'Explain'], ['←→', 'Word'], [',/.', 'Meaning'], ['p', 'Phrase'], ['?', 'Help']], ['Esc', 'Close'])
+      ? bar(['s', 'Save'], [['j/k', 'Scroll'], ['e', 'Explain'], ['←→', 'Word'], [',/.', 'Meaning'], ['p', 'Phrase'], ['?', 'Help']], ['Esc', lookupParent ? 'Back' : 'Close'])
       : bar(['Enter', 'Translate'], [['←→', 'Word'], ['↑↓', 'Line'], ['S', 'Save'], ['?', 'Help']], ['Esc', wordBuf ? 'Clear' : 'Back']);
     if (mode === 'note-input') return bar(['Enter', 'Save note'], [], ['Esc', 'Cancel']);
     if (mode === 'notebook') return bar(['Esc', 'Close'], notebook?.entries.length ? [['n', 'Note'], ['d', 'Delete']] : []);
@@ -1458,8 +1522,10 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
         ['j / k', 'Scroll the translation by one line'],
         ['[ / ]', 'Page through the translation, like PgUp / PgDn'],
         [', / .', 'Previous or next meaning'],
+        ['a', 'Listen to the word or stop playback'],
+        ['Enter', 'Look up the linked word in this meaning'],
         ['s / e / p', 'Save, explain or find a phrase'],
-        ['Esc', 'Close the translation panel'],
+        ['Esc', 'Return to the original word or close the panel'],
       ]],
       ['MOUSE', [
         ['m', 'Turn mouse support on or off'],
@@ -1489,7 +1555,7 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
       const visible = content.slice(start, start + panelHeight());
       const count = content.length > panelHeight() ? `${start + 1}–${start + visible.length}/${content.length}` : '';
       return <LibraryWindow bg={bg} cols={frameW} width={panelW} title="DICTIONARY" right={count}
-        lines={visible} footer={hints(panelW - 4, [['Esc', 'Close'], ['j/k', 'Scroll'], ['s', 'Save']])} />;
+        lines={visible} footer={hints(panelW - 4, [['Esc', lookupParent ? 'Back' : 'Close'], ['j/k', 'Scroll'], ['s', 'Save']])} />;
     }
     if (mode === 'note-input') {
       return window('NOTE', [t.label(trunc(notebook?.entries[notebook.idx]?.word ?? '', inner)), t.text(tail(noteBuf, inner - 1) + '▌')], [['Enter', 'Save'], ['Esc', 'Cancel']]);
@@ -1559,21 +1625,38 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
     if (farsi.others) lookupWrap(farsi.others, base - 4).forEach((l) => out.push(t.dim(`   ${l}`)));
   }
 
-  function panelContent(): { lines: string[]; explainStart: number } {
-    if (!panel) return { lines: [], explainStart: -1 };
+  function panelContent() {
+    const actions = new Map<number, () => void>();
+    if (!panel) return { lines: [], explainStart: -1, actions };
     const ai = analysis;
     const base = Math.max(12, panelW - 4);
     const out: string[] = [];
     let explainStart = -1;
+    // Keep clickable rows paired with the wrapped text, including in the popup.
+    const action = (label: string, run: () => void) => {
+      for (const line of lookupWrap(label, base)) {
+        actions.set(out.length, run);
+        out.push(t.accent(line));
+      }
+    };
+    const controls = () => {
+      if (audioEnabled) action(playing ? 'a  Stop audio' : 'a  Listen', toggleAudio);
+      action('e  Explain this word in context', () => void translateAt(wordCursor, 'explain'));
+      if (audioError) lookupWrap(audioError, base).forEach(line => out.push(t.warning(line)));
+      if (baseWord) action(`Enter  Look up “${baseWord}”`, () => void translateAt(wordCursor, 'base'));
+    };
+    if (lookupParent) action(`Esc  Back to “${cleanWordToken(lookupParent.panel.word)}”`, backToWord);
     if (panel.kind === 'loading') {
       lookupWrap(`Looking up “${panel.word}”…`, base).forEach(line => out.push(t.secondary(line)));
-      return { lines: out, explainStart };
+      controls();
+      return { lines: out, explainStart, actions };
     }
     if (panel.kind === 'notfound') {
       out.push(t.warning(trunc(panel.word, base)));
+      controls();
       lookupWrap(panel.note || 'No definition found.', base).forEach(line => out.push(t.secondary(line)));
       pushFarsi(out, panel.farsi, base);
-      return { lines: out, explainStart };
+      return { lines: out, explainStart, actions };
     }
     const entry = panel.result.entry!;
     const rawSenses: unknown = entry.senses;
@@ -1584,7 +1667,11 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
     const headword = cleanWordToken(panel.word);
     const headText = headword + (typeof entry.phonetic === 'string' ? `  ${entry.phonetic}` : '');
     lookupWrap(headText, base).forEach(line => out.push(t.label(line)));
-    if (entry.lemma && entry.lemma !== headword.toLowerCase()) {
+    controls();
+    if (panel.result.phraseCandidates.length) {
+      action(`p  Look up “${panel.result.phraseCandidates[0]!}”`, () => void translateAt(wordCursor, 'phrase'));
+    }
+    if (entry.lemma && entry.lemma !== headword.toLowerCase() && entry.lemma !== baseWord) {
       lookupWrap(`From ${entry.lemma}`, base).forEach(line => out.push(t.secondary(line)));
     }
     if (typeof sense.pos === 'string') lookupWrap(sense.pos, base - 2).forEach((l) => out.push(t.accent(` ${l}`)));
@@ -1605,6 +1692,10 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
       out.push('');
       lookupWrap(ai.explanation, base - 5).forEach((l, i) => out.push(i === 0 ? t.highlight(` AI · ${l}`) : t.highlight(`     ${l}`)));
       if (ai.paraphrase) lookupWrap(ai.paraphrase, base - 4).forEach((l) => out.push(t.secondary(`    ${l}`)));
+      if (ai.examples.length) {
+        out.push(t.secondary('    Three more examples:'));
+        ai.examples.forEach((example, index) => lookupWrap(`${index + 1}. ${example}`, base - 7).forEach((l, i) => out.push(t.secondary(`    ${i === 0 ? '' : '   '}${l}`))));
+      }
       if (ai.idiom) lookupWrap(ai.idiom, base - 4).forEach((l) => out.push(t.warning(`    ${l}`)));
       if (ai.ambiguous) out.push(t.warning('    multiple readings are plausible here'));
     } else if (analysisNote) {
@@ -1621,15 +1712,11 @@ export function Reader({ doc: sourceDoc, fingerprint: sourceFingerprint, onExit,
       lookupWrap(`sense ${Math.min(panel.senseIdx, senses.length - 1) + 1}/${senses.length} · ,/. more meanings`, base - 1)
         .forEach((l) => out.push(t.dim(` ${l}`)));
     }
-    if (panel.result.phraseCandidates.length) {
-      lookupWrap(`p  Look up “${panel.result.phraseCandidates[0]!}”`, base - 1)
-        .forEach((l) => out.push(t.accent(` ${l}`)));
-    }
     out.push('');
     lookupWrap(`source: ${[...(entry.sources ?? []), ...(ai ? [`ai:${ai.model}`] : [])].join(' + ')}`, base - 1)
       .forEach((l) => out.push(t.dim(` ${l}`)));
     if (ai) lookupWrap('AI generated the explanation.', base - 2).forEach((l) => out.push(t.dim(` ${l}`)));
-    return { lines: out, explainStart };
+    return { lines: out, explainStart, actions };
   }
 
   function LookupPanel(): React.ReactElement {

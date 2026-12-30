@@ -1,3 +1,5 @@
+import type { DictEntry, FarsiTranslation } from './types.js';
+
 /**
  * Morphological normalization — candidate lemmas, ordered. Never a blind
  * suffix strip: every rule produces a *candidate*, and the dictionary lookup
@@ -89,4 +91,40 @@ export function cleanWordToken(raw: string): string {
 export function isLookupable(raw: string): boolean {
   const w = cleanWordToken(raw);
   return w.length >= 2 && /^\p{L}[\p{L}'’-]*$/u.test(w);
+}
+
+/** Form-only definitions also occur in old cache records and the offline seed.
+ * Read the named word from the sense, since e.g. shelves can name shelf or shelve. */
+function referencedWord(definition: string): string | undefined {
+  const text = definition.trim().replace(/\s+/gu, ' ').replace(/^\([^)]*\)\s*/, '')
+    .replace(/^(?:(?:the|an?|irregular|alternative|archaic|rare|nonstandard) )+/i, '');
+  const form = /^(?:(?:past )?plural(?: form)?|past (?:tense|participle|form)|present participle|(?:first|second|third)-person singular(?: simple present(?: indicative)?)?|(?:simple )?past(?: tense)? and past participle|comparative|superlative|inflection) of /i;
+  const prefix = text.match(form);
+  if (!prefix) return undefined;
+  return text.slice(prefix[0].length).match(/^[“‘"'«]?(\p{L}+(?:[-'’]\p{L}+)*)[”’"'»]?(?=$|\s*(?:[,.;:،](?:\s|$)|\())/u)?.[1];
+}
+
+/** Abadis uses e.g. «جمع واژه ی: shelf» both by itself and in other meanings. */
+export function persianPlural(text: string): string | undefined {
+  return text.match(/(?:^|[،,(\s])(?:صورت\s+)?جمعِ?\s+(?:(?:کلمه|واژه)(?:ٔ|[\s\u200c]*[یي])?\s*)?:?\s*[«“"']?([a-z]+(?:[-'’][a-z]+)*)\b/i)?.[1];
+}
+
+export interface WordLink { word: string; sense?: number }
+
+/** Links without a sense apply to the entire lookup (lemma or Persian translation). */
+export function wordLinks(word: string, entry?: DictEntry | null, farsi?: FarsiTranslation | null): WordLink[] {
+  const headword = cleanWordToken(word).toLowerCase();
+  const links: WordLink[] = [];
+  const add = (target?: string, sense?: number) => {
+    if (!target || target.length > 100 || cleanWordToken(target) !== target || !isLookupable(target) || target.toLowerCase() === headword) return;
+    if (sense === undefined && links.some(link => link.word.toLowerCase() === target.toLowerCase())) return;
+    links.push(sense === undefined ? { word: target } : { word: target, sense });
+  };
+  if (Array.isArray(entry?.senses)) entry.senses.forEach((sense, i) => {
+    if (typeof sense.definition === 'string') add(referencedWord(sense.definition), i);
+  });
+  if (farsi) add(persianPlural(farsi.text) ?? persianPlural(farsi.others ?? '') ?? referencedWord(farsi.text));
+  add(entry?.baseWord);
+  add(entry?.lemma);
+  return links;
 }

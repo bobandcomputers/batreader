@@ -38,7 +38,7 @@ On a trusted local network, you can use plain HTTP without a certificate:
 batreader web --lan-http
 ```
 
-The terminal prints the host address, a pairing code, and a QR code. Connect the phone to the same reachable network, then scan the QR code. HTTPS devices may ask you to trust the certificate first. The host computer must stay awake and the server must keep running while another device reads.
+The terminal prints the host address, a pairing code, and a QR code. With `--lan-http`, the host browser stays closed; connect the phone to the same reachable network and scan the QR code. HTTPS devices may ask you to trust the certificate first. The host computer must stay awake and the server must keep running while another device reads.
 
 For HTTPS mode, install and trust the certificate through your device's normal certificate settings before continuing. Do not bypass a certificate warning. Allow inbound access to the selected port on a private network if the computer firewall asks. Do not forward the port through your router.
 
@@ -48,13 +48,17 @@ The pairing code grants access to the host's batreader library. Keep it private.
 
 Open the featured book to resume reading, or tap **View all** for the alphabetical library. Tap the three dots on the featured book for its details. The library shows a percentage and estimated time left in the current section when available. The estimate assumes 220 words per minute.
 
-In the reader, **Aa** opens appearance settings. The list opens contents and bookmarks, and the bookmark button saves your position. Scroll down to hide controls and up to bring them back. Between the sun and moon buttons, open **More reading controls** for search, saved words, or **Keep controls visible**.
+The reader keeps the selected theme and reading typeface. Every color theme has a light and dark variant, so the sun and moon controls at the bottom preserve the current theme family while changing its brightness. Tap **Aa** to adjust the text, or choose **Theme** to change the shared palette. The same controls keep their shape as the palette, typeface, size, line spacing, and column width change.
+
+The list opens contents and bookmarks, and the bookmark button saves your position. Scroll down to hide controls and up to bring them back. Between the sun and moon buttons, open **More reading controls** for search, saved words, or **Keep controls visible**.
 
 EPUB illustrations and embedded PDF photos appear alongside selectable text. For some PDFs, batreader can also recognize a diagram by its caption and drawing bounds. It renders just that region as an image when you reach it, and keeps the caption in the text. This requires Poppler's `pdftoppm` on the computer running batreader. EPUB images and embedded PDF photos work without Poppler. Diagrams with no recognizable caption or bounds may be missed.
 
 Scanned PDFs can show their embedded page images. OCR remains a separate, optional terminal action. Images stay on the host and are served only to paired browsers.
 
 Tap a word to look it up. To mark a passage, select the text and choose **Highlight**. Open **Highlights** to return to a passage or remove it. Highlights are stored in this browser, separately from the bookmarks shared with other devices.
+
+Choose **Listen** to hear a recorded English pronunciation on your device. The host caches available recordings for later use. If a meaning says “plural of man,” choose **Look up “man”** to read or hear the singular. **Save this meaning** keeps the sentence from the book. **Back to “men”** returns to the original entry without moving the page.
 
 ## Shared state and reading settings
 

@@ -47,3 +47,32 @@ export function makePdfWithVectorFigure(options: { clip?: string; caption?: stri
   tail += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
   return Buffer.concat([pdf, Buffer.from(tail)]);
 }
+
+/** A body paragraph, an interior large-font heading, and another body paragraph. */
+export function makePdfWithStyledHeading(): Buffer {
+  const stream = [
+    'BT /F1 10 Tf 20 180 Td (The network carries packets between connected hosts.) Tj',
+    '0 -16 Td (Routers inspect addresses before forwarding each packet.) Tj',
+    '0 -30 Td /F2 16 Tf (Network Layer) Tj',
+    '0 -30 Td /F1 10 Tf (This layer provides logical addressing across multiple links.) Tj',
+    '0 -16 Td (It also selects routes through the network.) Tj ET',
+  ].join('\n');
+  const objects = [
+    Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+    Buffer.from('<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
+    Buffer.from('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 220] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 4 0 R >>'),
+    Buffer.from(`<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`),
+    Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+    Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>'),
+  ];
+  let pdf = Buffer.from('%PDF-1.4\n');
+  const offsets: number[] = [];
+  for (const object of objects) {
+    offsets.push(pdf.length);
+    pdf = Buffer.concat([pdf, Buffer.from(`${offsets.length} 0 obj\n`), object, Buffer.from('\nendobj\n')]);
+  }
+  let tail = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets) tail += `${String(offset).padStart(10, '0')} 00000 n \n`;
+  tail += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
+  return Buffer.concat([pdf, Buffer.from(tail)]);
+}

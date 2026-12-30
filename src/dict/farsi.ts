@@ -13,6 +13,7 @@ import path from 'node:path';
 import { cacheDir } from '../paths.js';
 import type { DictConfig } from '../config.js';
 import type { FarsiTranslation } from './types.js';
+import { persianPlural } from './lemmatize.js';
 
 const URL_BASE = 'https://abadis.ir/entofa/';
 const FOUND_TTL_MS = 30 * 24 * 3600_000;
@@ -34,8 +35,14 @@ export function parseAbadis(html: string): FarsiTranslation | null {
     return v || undefined;
   };
   const text = pick('معنی');
-  if (!text) return null;
-  return { text, others: pick('معانی دیگر') };
+  if (text) return { text, others: pick('معانی دیگر') };
+  // Some plurals have a single unlabelled row just above the dictionary's
+  // controls. Keep the search out of the examples and community comments.
+  const end = html.search(/<div\b[^>]*\bid=["']meanTools["']/i);
+  const start = html.lastIndexOf('<hr', end);
+  if (start < 0 || end < 0) return null;
+  const row = strip(html.slice(start, end));
+  return persianPlural(row) ? { text: row } : null;
 }
 
 /* ---- cache: keyed by the ENGLISH word (the cache-name sanitizer is ASCII) ---- */

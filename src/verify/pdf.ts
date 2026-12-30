@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import jpeg from 'jpeg-js';
 import { canRenderPdfCrops } from './pdf-crop.js';
 import { findVectorFigures, type PageFigures, type PdfFigure } from './pdf-figures.js';
+import { detectPdfHeadingSpans, pdfTextLines, type PdfTextLine } from './pdf-headings.js';
 
 export interface PdfValidation {
   ok: boolean;
@@ -102,6 +103,8 @@ export interface PdfPages {
   pages: string[];
   /** Intrinsic page dimensions in PDF points, aligned with pages. */
   sizes: Array<{ width: number; height: number }>;
+  /** Offsets of high-confidence, typographically distinct subheadings per page. */
+  headingSpans: Array<Array<{ start: number; end: number }>>;
   /** Embedded pixels and bounded diagram regions in page operator order. */
   images: Array<Array<PdfImage | PdfFigure>>;
   missingRenderer: boolean;
@@ -131,6 +134,7 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
   try {
     const pages: string[] = [];
     const sizes: Array<{ width: number; height: number }> = [];
+    const pageTextLines: PdfTextLine[][] = [];
     const images: PdfPages['images'] = [];
     let canCrop: boolean | undefined;
     for (let i = 1; i <= doc.numPages; i++) {
@@ -139,24 +143,27 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
       const width = view ? Math.abs(view[2]! - view[0]!) : 612;
       const height = view ? Math.abs(view[3]! - view[1]!) : 792;
       const tc = await page.getTextContent({ normalizeWhitespace: false, disableCombineTextItems: false });
-      // line assembly identical to pdf-parse's render_page: items sharing a
-      // baseline y continue the line, a new y starts one
-      let lastY: number | undefined;
-      let text = '';
-      for (const item of tc.items) {
-        const y = item.transform[5];
-        if (lastY === undefined || lastY === y) text += item.str;
-        else text += '\n' + item.str;
-        lastY = y;
-      }
+      // Preserve pdf-parse's per-baseline line assembly and record conservative
+      // heading spans separately so raw page text and chapter detection stay intact.
+      const textLines = pdfTextLines(tc.items, tc.styles ?? {});
+      const text = textLines.map(line => line.text).join('\n');
       pages.push(text);
       sizes.push({ width, height });
+      pageTextLines.push(textLines);
       const ops = await page.getOperatorList().catch(() => null);
       const figures = ops && canCrop !== false ? findVectorFigures(page, pdfjs, ops, tc.items) : undefined;
       if (figures) canCrop ??= await canRenderPdfCrops();
       images.push(await extractPdfImages(page, pdfjs, ops, canCrop ? figures : undefined));
       page.cleanup?.();
     }
+    const repeatedLines = new Map<string, number>();
+    for (const lines of pageTextLines) {
+      for (const line of new Set(lines.map(item => item.text.trim().toLocaleLowerCase()).filter(Boolean))) {
+        repeatedLines.set(line, (repeatedLines.get(line) ?? 0) + 1);
+      }
+    }
+    const repeated = new Set([...repeatedLines].filter(([, count]) => count > 1).map(([line]) => line));
+    const headingSpans = pageTextLines.map(lines => detectPdfHeadingSpans(lines, repeated));
     const meta = await doc.getMetadata().catch(() => null);
     const clean = (s: unknown): string | undefined =>
       typeof s === 'string' && s.trim() ? s.replace(/\s+/g, ' ').trim().slice(0, 200) : undefined;
@@ -164,6 +171,7 @@ export async function pdfPages(body: Uint8Array): Promise<PdfPages> {
       count: doc.numPages,
       pages,
       sizes,
+      headingSpans,
       images,
       missingRenderer: canCrop === false,
       title: clean((meta as any)?.info?.Title),

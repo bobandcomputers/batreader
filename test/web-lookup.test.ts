@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
@@ -103,6 +103,76 @@ test('browser lookup responds locally first, then enriches English and Persian s
     if (previous.cache === undefined) delete process.env.BATREADER_CACHE; else process.env.BATREADER_CACHE = previous.cache;
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test('linked word actions use the base entry and recording while keeping the book sentence', async t => {
+  const home = await mkdtemp(path.join(tmpdir(), 'batreader-linked-word-'));
+  const env = { HOME: home, USERPROFILE: home, BATREADER_STATE: path.join(home, 'state'), BATREADER_CACHE: path.join(home, 'cache') };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  t.after(async () => {
+    for (const [k, v] of Object.entries(previous)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    await rm(home, { recursive: true, force: true });
+  });
+  const [{ importLocalBook }, { startWebServer }, { faCachePath }, { hashKey }, { userConfigPath }] = await Promise.all([
+    import('../src/reader/import.js'), import('../src/web/server.js'), import('../src/dict/farsi.js'), import('../src/util/hash.js'), import('../src/config.js'),
+  ]);
+  const sentence = 'Two men crossed the street.';
+  const book = path.join(home, 'Reading.txt');
+  const content = `The men waited. ${sentence} They gave up.`;
+  const audio = path.join(env.BATREADER_CACHE, 'dict', 'audio');
+  await Promise.all([audio, path.dirname(userConfigPath()), path.dirname(faCachePath('man'))].map(dir => mkdir(dir, { recursive: true })));
+  await writeFile(userConfigPath(), 'dict:\n  online: false\n  farsi: true\n');
+  await writeFile(book, content);
+  await writeFile(faCachePath('man'), JSON.stringify({ savedAt: Date.now(), t: { text: 'مرد' } }));
+  const bytes = Buffer.from('ID3 test fixture for byte ranges');
+  await writeFile(path.join(audio, `${hashKey('man')}.mp3`), bytes);
+  const bookId = (await importLocalBook(book)).imported[0]!.bookId;
+  const app = await startWebServer({ port: 0 });
+  try {
+    const paired = await fetch(`${app.url}/api/pair`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: app.pairingCode }),
+    });
+    const cookie = paired.headers.get('set-cookie')!.split(';')[0]!;
+    const url = `${app.url}/api/books/${bookId}`;
+    const at = { sectionIdx: 0, block: 0, offset: content.lastIndexOf('men') };
+    const post = (action: string, extra = {}) => fetch(`${url}/${action}`, {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ ...at, ...extra }),
+    });
+    const base = { baseWord: 'man' };
+    const original = await (await post('lookup')).json();
+    assert.equal(original.word, 'men');
+    assert.equal(original.pendingOnline, false);
+    assert.equal(original.audioEnabled, true);
+    const linked = await (await post('lookup', base)).json();
+    assert.equal(linked.word, 'man');
+    assert.equal(linked.sentence, sentence);
+    assert.equal(linked.farsi.text, 'مرد');
+    assert.match(linked.result.entry.senses[0].definition, /adult male/);
+    assert.equal((await (await post('farsi', base)).json()).farsi.text, 'مرد');
+    const saved = await (await post('vocabulary', base)).json();
+    assert.equal(saved.entry.word, 'man');
+    assert.equal(saved.entry.sentence, sentence);
+    assert.equal(saved.entry.definition, linked.result.entry.senses[0].definition);
+    assert.equal((await post('lookup', { baseWord: 'unrelated' })).status, 400);
+    const phrase = await (await post('lookup', { offset: content.indexOf('gave'), phrase: true })).json();
+    assert.equal(phrase.word, 'give up');
+    assert.equal(phrase.sentence, 'They gave up.');
+
+    const sound = `${url}/pronunciation?sectionIdx=0&block=0&offset=${at.offset}`;
+    assert.equal((await fetch(sound)).status, 401);
+    assert.equal((await fetch(sound, { headers: { cookie } })).status, 404, 'never play the singular instead of the selected plural');
+    const clip = await fetch(sound + '&baseWord=man', { headers: { cookie } });
+    assert.equal(clip.headers.get('content-type'), 'audio/mpeg');
+    assert.deepEqual(Buffer.from(await clip.arrayBuffer()), bytes);
+    const probe = await fetch(sound + '&baseWord=man', { headers: { cookie, range: 'bytes=0-1' } });
+    assert.equal(probe.status, 206);
+    assert.equal(probe.headers.get('content-range'), `bytes 0-1/${bytes.length}`);
+    assert.equal(await probe.text(), 'ID');
+    await writeFile(userConfigPath(), 'dict:\n  online: false\n  audio: false\n');
+    assert.equal((await (await post('lookup', base)).json()).audioEnabled, false);
+    assert.equal((await fetch(sound + '&baseWord=man', { headers: { cookie } })).status, 404);
+  } finally { await app.close(); }
 });
 
 test('browser serves EPUB figures through an authorized media endpoint', async () => {

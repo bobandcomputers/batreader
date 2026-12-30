@@ -2,8 +2,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { THEMES, getThemeName, setActiveTheme, themeNamesGrouped, DEFAULT_THEME_NAME } from '../src/ui/theme.js';
+import { THEMES, getThemeName, setActiveTheme, themeNamesGrouped, themeVariant, DEFAULT_THEME_NAME } from '../src/ui/theme.js';
 import { parseFcList, rankFonts, fontSwitchSupported, applyTerminalFont, READING_FONTS } from '../src/reader/fonts.js';
+import { shouldOpenWebBrowser } from '../src/web/run.js';
 import { loadPrefs, savePrefs } from '../src/reader/prefs.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -47,12 +48,33 @@ test('theme split: every theme has a scheme; default is a LIGHT theme; groups pa
   assert.ok(ordered.indexOf(DEFAULT_THEME_NAME) < ordered.length / 2 + light.length, 'light group leads the picker order');
 });
 
+test('every theme family has a light and dark variant', () => {
+  for (const [key, theme] of Object.entries(THEMES)) {
+    const family = theme.family ?? key;
+    const light = themeVariant(key, 'light');
+    const dark = themeVariant(key, 'dark');
+    assert.ok(light, `${family} needs a light variant`);
+    assert.ok(dark, `${family} needs a dark variant`);
+    assert.equal(THEMES[light!]?.scheme, 'light');
+    assert.equal(THEMES[dark!]?.scheme, 'dark');
+    assert.equal(THEMES[light!]?.family ?? light, family);
+    assert.equal(THEMES[dark!]?.family ?? dark, family);
+  }
+});
+
 test('setActiveTheme: switches, rejects unknown, getThemeName reflects it', () => {
   const before = getThemeName();
   assert.equal(setActiveTheme('nope'), false);
   assert.equal(setActiveTheme('sepia'), true);
   assert.equal(getThemeName(), 'sepia');
   setActiveTheme(before);
+});
+
+test('--lan-http uses the QR handoff without opening the host browser', () => {
+  assert.equal(shouldOpenWebBrowser({}), true);
+  assert.equal(shouldOpenWebBrowser({ open: false }), false);
+  assert.equal(shouldOpenWebBrowser({ lanHttp: true }), false);
+  assert.equal(shouldOpenWebBrowser({ lan: true }), true);
 });
 
 test('parseFcList: splits comma families, dedupes case-insensitively, keeps display case', () => {

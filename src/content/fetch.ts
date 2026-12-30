@@ -10,7 +10,7 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { pipeline } from 'node:stream/promises';
 
-export const USER_AGENT = 'batreader/0.4 (terminal book reader)';
+export const USER_AGENT = 'batreader/0.6.1 (https://github.com/bobandcomputers/batreader)';
 
 export class GuardError extends Error {
   constructor(public code: 'private_host' | 'bad_scheme' | 'bad_url' | 'too_many_redirects' | 'dns_error' | 'too_large' | 'timeout' | 'network', msg: string, public cause?: unknown) {
